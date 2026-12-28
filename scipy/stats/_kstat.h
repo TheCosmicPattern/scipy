@@ -2074,42 +2074,6 @@ typedef unsigned __int128 ks_pair;
 #define KS_HAVE_FIELDS 1
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
 #include <arm_neon.h>
-static inline int ks_mean8(const uint64_t *row, int n, double h, double hl,
-                           uint64_t base, uint64_t *a, uint64_t *b)
-{
-    uint64x2_t hi[4] = {0}, lo[4] = {0};
-    uint64x2_t v_abs64 = vdupq_n_u64(UINT64_MAX >> 1);
-    uint64x2_t v_one64 = vdupq_n_u64(1);
-    uint64x2_t v_base_m1 = vdupq_n_u64(base - 1);
-    uint64x2_t v_lim64 = vdupq_n_u64(base + ((uint64_t)32 << 52));
-    uint64x2_t high_bad[2] = {0}, tail_cnt[2] = {0};
-    for (int i = 0; i < n; i += 8) {
-        for (int j = 0; j < 4; ++j) {
-            uint64x2_t u = vld1q_u64(row + i + 2 * j);
-            uint64x2_t aw = vandq_u64(u, v_abs64);
-            high_bad[j & 1] = vorrq_u64(high_bad[j & 1], vcgeq_u64(aw, v_lim64));
-            /* (aw - 1) < (base - 1) holds iff 0 < aw < base (excludes +-0.0). */
-            tail_cnt[j & 1] = vsubq_u64(tail_cnt[j & 1],
-                                        vcgtq_u64(v_base_m1, vsubq_u64(aw, v_one64)));
-            float64x2_t x = vreinterpretq_f64_u64(u);
-            float64x2_t y = vaddq_f64(x, vdupq_n_f64(h));
-            float64x2_t z = vsubq_f64(vdupq_n_f64(hl), y);
-            hi[j] = vaddq_u64(hi[j], vreinterpretq_u64_f64(y));
-            lo[j] = vaddq_u64(lo[j], vreinterpretq_u64_f64(vaddq_f64(z, x)));
-        }
-    }
-    for (int j = 1; j < 4; ++j) {
-        hi[0] = vaddq_u64(hi[0], hi[j]);
-        lo[0] = vaddq_u64(lo[0], lo[j]);
-    }
-    *a += vaddvq_u64(hi[0]);
-    *b += vaddvq_u64(lo[0]);
-    uint64x2_t hb = vorrq_u64(high_bad[0], high_bad[1]);
-    if ((vgetq_lane_u64(hb, 0) | vgetq_lane_u64(hb, 1)) != 0) {
-        return -1;
-    }
-    return (int)vaddvq_u64(vaddq_u64(tail_cnt[0], tail_cnt[1]));
-}
 #define KS_MEAN8 1
 #endif
 
@@ -2969,14 +2933,17 @@ retry_narrow:
         if (is_f16) ks_widen_f16(s16 + start, buf, (size_t)len);
         else ks_widen_f32(s32 + start, buf, (size_t)len);
 #ifdef KS_MEAN8
+        uint64_t block_peak = 0;
         int pos = len & ~7;
-        int m_tails = ks_mean8(buf, pos, h, hl, base, &a, &b);
-        int high_exc = m_tails < 0;
-        if (!high_exc) tails += m_tails;
+        int m_tails = 0;
+        ks_mean_guard8(buf, pos, base, h, hl, &a, &b, &block_peak, &m_tails);
+        int high_exc = block_peak >= limit;
+        tails += m_tails;
         for (int i = pos; i < len; ++i) {
             uint64_t w = buf[i];
             uint64_t aw = w & (UINT64_MAX >> 1);
             high_exc |= aw >= limit;
+            block_peak = aw > block_peak ? aw : block_peak;
             tails += (aw != 0) & (aw < base);
             double x = ks_real(w);
             double hi = h + x;
@@ -2999,10 +2966,18 @@ retry_narrow:
         if (high_exc) {
             if (!exact_peak) {
                 exact_peak = 1;
+#ifdef KS_MEAN8
+                /* The widened block has already supplied its peak exponent.
+                 * Earlier accepted blocks are below this block's outlier. */
+                peak = block_peak << 1;
+                for (int i = start+len; i < n; ++i) {
+                    uint64_t w = (is_f16 ? ks_f16_to_f64_bits(s16[i])
+                                         : ks_f32_to_f64_bits(s32[i])) << 1;
+                    if (w > peak) peak = w;
+                }
+#else
                 raw_peak = 0;
                 if (is_f16) {
-                    /* An earlier accepted tile is below the limit that
-                     * this tile has crossed. */
                     for (int i = start; i < n; ++i) {
                         uint32_t u = (uint32_t)(s16[i] & 0x7fffu);
                         if (u > raw_peak) raw_peak = u;
@@ -3015,6 +2990,7 @@ retry_narrow:
                 }
                 peak = (is_f16 ? ks_f16_to_f64_bits((uint16_t)raw_peak)
                                : ks_f32_to_f64_bits(raw_peak)) << 1;
+#endif
                 e = (int)(peak >> 53) - 1023 + 1;
                 ks_restore_speculative_fp(prior_fp);
                 goto retry_narrow;
