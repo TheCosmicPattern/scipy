@@ -3777,6 +3777,31 @@ if probe_flag:
             assert results[0][1].view('u8') != results[1][1].view('u8')
 
     @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
+    def test_long_window_cross_end_return_changes_direction(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        n, step = 129, 128
+        rng = np.random.default_rng(453)
+        source = np.empty(n + 2*step)
+        source[:n] = 1. + rng.permutation(n)*2.**-20
+        source[0] = 0.
+        for j in range(2):
+            leaving = source[j*step:j*step+step]
+            incoming = np.r_[leaving[40:], leaving[:40][::-1]]
+            incoming.view('u8')[incoming == 0.] ^= np.uint64(1 << 63)
+            source[n+j*step:n+(j+1)*step] = incoming
+        source[-1] += 0.125
+        original = source.view('u8').copy()
+        rows = windows(source, n)[::step]
+        for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            want = np.array([float(_exact_kstat_ref(row)[col]) for row in rows])
+            assert want[0] == want[1] and want[1] != want[2]
+            for view, expected in ((rows, want), (rows[::-1, ::-1], want[::-1])):
+                actual = fn(view, order, axis=1)
+                assert_equal(actual.view('u8'), expected.view('u8'))
+        assert_equal(source.view('u8'), original)
+
+    @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
     def test_long_window_zero_encodings_and_next_contact(self, xp):
         from numpy.lib.stride_tricks import sliding_window_view as windows
 

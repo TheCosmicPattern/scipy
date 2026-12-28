@@ -3440,10 +3440,29 @@ ks_boundary_powers_return(const uint64_t *old, const uint64_t *new,
         }
         if (!remaining) break;
         --remaining;
-        if (ks_same_power_contribution(a[0], b[left-1])) { ++a; --left; continue; }
+        if (ks_same_power_contribution(a[0], b[left-1])) {
+            ++a; --left;
+            /* The attained cross-end match already establishes a possible
+             * continuation. Consume it until the actual next pair differs;
+             * then return to the general unmatched-interior operation. */
+            while (left && remaining) {
+                --remaining;
+                if (!ks_same_power_contribution(a[0], b[left-1])) break;
+                ++a; --left;
+            }
+            continue;
+        }
         if (!remaining) break;
         --remaining;
-        if (ks_same_power_contribution(a[left-1], b[0])) { ++b; --left; continue; }
+        if (ks_same_power_contribution(a[left-1], b[0])) {
+            ++b; --left;
+            while (left && remaining) {
+                --remaining;
+                if (!ks_same_power_contribution(a[left-1], b[0])) break;
+                ++b; --left;
+            }
+            continue;
+        }
         if (!matched_front) {
             if (!remaining) break;
             --remaining;
