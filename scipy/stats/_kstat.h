@@ -827,9 +827,9 @@ static inline ks_int ks_extend(ks_u128 value)
     return a;
 }
 
-/* Encode the requested binary format directly from the retained quotient,
- * remainder and discarded numerator. The binary64 caller uses the same
- * operation; no intermediate binary64 value is needed for a narrower one. */
+/* Encode the requested binary format directly from a quotient with one or two
+ * extra bits, its remainder and the discarded numerator. Its precision follows
+ * the target; a narrower result needs no intermediate binary64 value. */
 static inline uint64_t ks_finish_bits(ks_u128 p, uint64_t tail, uint64_t den,
                                       int scale, int neg, int out_bits)
 {
@@ -844,14 +844,13 @@ static inline uint64_t ks_finish_bits(ks_u128 p, uint64_t tail, uint64_t den,
     } else {
         q = ks_u128_div64(p, den, &rem);
     }
-    int guard = 1 + (int)(q >> 54);
-    int exponent = guard + 52 + scale;
+    int guard = 1 + (int)(q >> (precision + 1));
+    int exponent = guard + precision - 1 + scale;
     uint64_t sign = (uint64_t)neg << (out_bits - 1);
     if (exponent < emin - precision || exponent > emax) {
         return sign | (exponent > emax
                        ? ((uint64_t)(2 * emax + 1) << (precision - 1)) : 0);
     }
-    guard += 53 - precision;
     if (exponent < emin) {
         guard += emin - exponent;
         exponent = emin;
@@ -886,7 +885,8 @@ static inline uint64_t ks_round_bits(ks_int a, uint64_t den, int dbits,
         return 0;
     }
     int bits = 64 * top + 64 - ks_clz64(a.x[top]);
-    int cut = bits - dbits - 54;
+    int precision = out_bits == 16 ? 11 : (out_bits == 32 ? 24 : 53);
+    int cut = bits - dbits - (precision + 1);
     uint64_t tail = 0;
     ks_u128 p;
     if (cut <= 0) {
@@ -942,8 +942,9 @@ static inline uint64_t ks_mean_aligned_bits(ks_u128 a, int bits, int neg,
                         | ((uint64_t)(e + emax) << (precision - 1));
         return head + (uint64_t)(fraction >> (128 - precision));
     }
-    return ks_finish_bits(aligned >> 74, (aligned << 54) != 0, 1,
-                          scale + bits - 54 - (dbits - 1), neg, out_bits);
+    int kept = precision + 1;
+    return ks_finish_bits(aligned >> (128 - kept), (aligned << kept) != 0, 1,
+                          scale + bits - kept - (dbits - 1), neg, out_bits);
 }
 #endif
 
