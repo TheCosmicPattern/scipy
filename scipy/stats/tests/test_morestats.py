@@ -4720,6 +4720,26 @@ if probe_flag:
                         assert np.isnan(got[0]) and np.isnan(got[1])
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_narrow_subnormal_occurrences_return(self, xp):
+        # Every half-precision subnormal, and binary32 subnormals on both
+        # sides of each possible leading-bit position, survive the public
+        # reduction in either traversal. The mean of two identical values
+        # is the original represented value.
+        half = np.arange(1, 1 << 10, dtype=np.uint16)
+        single = np.array(sorted({m for bit in range(23)
+                                  for m in ((1 << bit) - 1, 1 << bit,
+                                            (1 << bit) + 1)
+                                  if 0 < m < 1 << 23}), dtype=np.uint32)
+        for magnitude, sign, dtype, word in ((half, 1 << 15, np.float16, 'u2'),
+                                              (single, 1 << 31, np.float32, 'u4')):
+            words = np.concatenate((magnitude, magnitude | sign))
+            values = words.view(dtype)
+            rows = np.stack((values, values), axis=1)
+            for data in (rows, rows[:, ::-1], np.repeat(rows, 2, axis=1)[:, ::2]):
+                result = np.asarray(stats.kstat(data, 1, axis=1))
+                assert_equal(result.view(word), words)
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_narrow_peak_return_with_subnormal_occurrences(self, xp):
         rng = np.random.default_rng(318092)
         for dtype, word, p, emin, emax in ((np.float16, 'u2', 11, -14, 15),

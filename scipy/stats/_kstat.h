@@ -199,52 +199,45 @@ static inline int ks_midpoint(double x, int out_bits)
     return ((w | ((uint64_t)1 << 52)) & (2 * half - 1)) == half;
 }
 
-static inline uint64_t ks_f32_to_f64_bits(uint32_t u)
+/* Widen a binary interchange word without performing floating arithmetic.
+ * The caller supplies the source format; the sign, NaN payload and subnormal
+ * occurrences remain part of the returned binary64 word. */
+static inline uint64_t ks_binary_to_f64_bits(uint32_t u, int fbits, int ebits,
+                                             int bias)
 {
-    uint64_t sign = (uint64_t)(u >> 31) << 63;
-    uint32_t exp = (u >> 23) & 0xffu;
-    uint32_t frac = u & 0x7fffffu;
-    if (exp == 0xffu) {
-        return sign | ((uint64_t)0x7ffu << 52) | ((uint64_t)frac << 29);
+    uint32_t frac_mask = ((uint32_t)1 << fbits) - 1;
+    uint32_t exp_mask = ((uint32_t)1 << ebits) - 1;
+    uint64_t sign = (uint64_t)(u >> (fbits + ebits)) << 63;
+    uint32_t exp = (u >> fbits) & exp_mask;
+    uint32_t frac = u & frac_mask;
+    if (exp == exp_mask) {
+        return sign | ((uint64_t)0x7ffu << 52) | ((uint64_t)frac << (52 - fbits));
     }
     if (exp == 0u) {
         if (frac == 0u) {
             return sign;
         }
         int shift = 0;
-        while (!(frac & 0x800000u)) {
+        while (!(frac & ((uint32_t)1 << fbits))) {
             frac <<= 1;
             ++shift;
         }
-        uint64_t sig = (uint64_t)(frac & 0x7fffffu);
-        uint64_t e64 = (uint64_t)(1023 - 126 - shift);
-        return sign | (e64 << 52) | (sig << 29);
+        uint64_t sig = (uint64_t)(frac & frac_mask);
+        uint64_t e64 = (uint64_t)(1023 - (bias - 1) - shift);
+        return sign | (e64 << 52) | (sig << (52 - fbits));
     }
-    return sign | ((uint64_t)(exp + (1023 - 127)) << 52) | ((uint64_t)frac << 29);
+    return sign | ((uint64_t)(exp + (1023 - bias)) << 52)
+                | ((uint64_t)frac << (52 - fbits));
+}
+
+static inline uint64_t ks_f32_to_f64_bits(uint32_t u)
+{
+    return ks_binary_to_f64_bits(u, 23, 8, 127);
 }
 
 static inline uint64_t ks_f16_to_f64_bits(uint16_t u)
 {
-    uint64_t sign = (uint64_t)(u >> 15) << 63;
-    uint32_t exp = (u >> 10) & 0x1fu;
-    uint32_t frac = u & 0x3ffu;
-    if (exp == 0x1fu) {
-        return sign | ((uint64_t)0x7ffu << 52) | ((uint64_t)frac << 42);
-    }
-    if (exp == 0u) {
-        if (frac == 0u) {
-            return sign;
-        }
-        int shift = 0;
-        while (!(frac & 0x400u)) {
-            frac <<= 1;
-            ++shift;
-        }
-        uint64_t sig = (uint64_t)(frac & 0x3ffu);
-        uint64_t e64 = (uint64_t)(1023 - 14 - shift);
-        return sign | (e64 << 52) | (sig << 42);
-    }
-    return sign | ((uint64_t)(exp + (1023 - 15)) << 52) | ((uint64_t)frac << 42);
+    return ks_binary_to_f64_bits(u, 10, 5, 15);
 }
 
 static inline uint32_t ks_f64_to_narrow_rne(double x, int p, int emin,
@@ -2726,6 +2719,34 @@ static inline size_t ks_mean_batch(const uint64_t *data, size_t count, int n,
 }
 #endif
 
+#ifdef KS_MEAN8
+/* All lanes have exponent zero. Widen their attained fractions and signs
+ * together; a zero fraction retains only its sign. */
+static inline void ks_widen_subnormal4(uint32x4_t source, uint64_t *out,
+                                       int fbits, int signbit, int bias)
+{
+    uint32x4_t mask = vdupq_n_u32(((uint32_t)1 << fbits) - 1);
+    uint32x4_t frac = vandq_u32(source, mask);
+    uint32x4_t nonzero = vcgtq_u32(frac, vdupq_n_u32(0));
+    uint32x4_t shift = vsubq_u32(vclzq_u32(frac), vdupq_n_u32(31 - fbits));
+    uint32x4_t sig = vandq_u32(vshlq_u32(frac, vreinterpretq_s32_u32(shift)), mask);
+    uint32x4_t exp = vandq_u32(vsubq_u32(vdupq_n_u32(1024 - bias), shift), nonzero);
+    uint32x4_t sign = vandq_u32(source, vdupq_n_u32((uint32_t)1 << signbit));
+    uint64x2_t sign_shift = vdupq_n_u64(63 - signbit);
+    uint64x2_t sig_shift = vdupq_n_u64(52 - fbits);
+    for (int half = 0; half < 2; ++half) {
+        uint32x2_t s = half ? vget_high_u32(sign) : vget_low_u32(sign);
+        uint32x2_t e = half ? vget_high_u32(exp) : vget_low_u32(exp);
+        uint32x2_t m = half ? vget_high_u32(sig) : vget_low_u32(sig);
+        uint64x2_t result = vorrq_u64(
+            vshlq_u64(vmovl_u32(s), vreinterpretq_s64_u64(sign_shift)),
+            vorrq_u64(vshlq_n_u64(vmovl_u32(e), 52),
+                      vshlq_u64(vmovl_u32(m), vreinterpretq_s64_u64(sig_shift))));
+        vst1q_u64(out + 2 * half, result);
+    }
+}
+#endif
+
 static inline void ks_widen_f32(const uint32_t *src, uint64_t *dst, size_t n)
 {
     size_t i = 0;
@@ -2748,6 +2769,8 @@ static inline void ks_widen_f32(const uint32_t *src, uint64_t *dst, size_t n)
                 vaddq_u64(vshll_n_u32(vget_high_u32(mag), 29), v_bias));
             vst1q_u64(dst + i, lo);
             vst1q_u64(dst + i + 2, hi);
+        } else if (vminvq_u32(exp_m1) == UINT32_MAX) {
+            ks_widen_subnormal4(u, dst + i, 23, 31, 127);
         } else {
             dst[i] = ks_f32_to_f64_bits(src[i]);
             dst[i + 1] = ks_f32_to_f64_bits(src[i + 1]);
@@ -2789,6 +2812,9 @@ static inline void ks_widen_f16(const uint16_t *src, uint64_t *dst, size_t n)
             vst1q_u64(dst + i + 6, vorrq_u64(
                 vshlq_n_u64(vmovl_u32(vget_high_u32(s1)), 48),
                 vaddq_u64(vshlq_n_u64(vmovl_u32(vget_high_u32(m1)), 42), v_bias)));
+        } else if (vminvq_u16(exp_m1) == UINT16_MAX) {
+            ks_widen_subnormal4(vmovl_u16(vget_low_u16(u)), dst + i, 10, 15, 15);
+            ks_widen_subnormal4(vmovl_u16(vget_high_u16(u)), dst + i + 4, 10, 15, 15);
         } else {
             for (size_t k = 0; k < 8; ++k) dst[i + k] = ks_f16_to_f64_bits(src[i + k]);
         }
