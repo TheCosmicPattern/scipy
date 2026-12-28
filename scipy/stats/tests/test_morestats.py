@@ -4686,6 +4686,37 @@ if probe_flag:
                         assert_equal(got.view('u8'), want.view('u8'))
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_peak_retry_varied_occurrences(self, xp):
+        rng = np.random.default_rng(318091)
+        for n in (129, 257, 1025, 2049, 4095, 4096, 4097):
+            for j in range(24):
+                row = rng.integers(-32, 33, n).astype(np.float64)
+                row[::7], row[1::11] = 0., -0.
+                row[n//4] = (-1.)**j * 2.**(20+j % 25)
+                row[-1] = (-1.)**(j+1) * 2.**(25+j % 25)
+                if j == 22:
+                    row[n//2] = np.inf
+                elif j == 23:
+                    row[n//2] = np.nan
+                if j < 22:
+                    vals = [int(x) for x in row]
+                    s = sum(vals)
+                    q = sum(x*x for x in vals)
+                    want = (float(Fraction(s, n)),
+                            float(Fraction(n*q-s*s, n*(n-1))))
+                for data in (row, row[::-1], np.repeat(row, 2)[::2]):
+                    with warnings.catch_warnings(), np.errstate(all='ignore'):
+                        warnings.simplefilter('ignore', RuntimeWarning)
+                        got = (stats.kstat(data, 1), stats.kstat(data, 2))
+                    if j < 22:
+                        assert_equal(np.asarray(got).view('u8'),
+                                     np.asarray(want).view('u8'))
+                    elif j == 22:
+                        assert got[0] == np.inf and np.isnan(got[1])
+                    else:
+                        assert np.isnan(got[0]) and np.isnan(got[1])
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_zero_samples_recover_later_scale(self, xp):
         n = 8193
         for dtype in (np.float16, np.float32, np.float64):
