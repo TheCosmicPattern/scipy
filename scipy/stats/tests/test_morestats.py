@@ -4804,6 +4804,21 @@ if probe_flag:
                                 assert int(got.view(word)) == want
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_narrow_mean_underflow_keeps_sign(self, xp):
+        # Different counts and layouts preserve the signed result when one
+        # represented source value contributes less than half a target unit.
+        for dtype, word in ((np.float16, 'u2'), (np.float32, 'u4')):
+            tiny = np.nextafter(dtype(0), dtype(1))
+            sign_word = 1 << (np.dtype(dtype).itemsize * 8 - 1)
+            for n in (255, 256, 257):
+                for sign in (-1, 1):
+                    values = np.zeros(n, dtype=dtype)
+                    values[0] = sign * tiny
+                    for row in (values, values[::-1], np.repeat(values, 2)[::2]):
+                        got = np.asarray(stats.kstat(row, 1))
+                        assert int(got.view(word)) == (sign_word if sign < 0 else 0)
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_narrow_subnormal_occurrences_return(self, xp):
         # Every half-precision subnormal, and binary32 subnormals on both
         # sides of each possible leading-bit position, survive the public

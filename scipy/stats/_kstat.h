@@ -923,6 +923,30 @@ static inline int ks_target_interval(ks_int lower, ks_int upper, uint64_t den,
     return 2;
 }
 
+#if defined(__SIZEOF_INT128__) && !defined(KSTAT_PORTABLE)
+/* A grid-aligned denominator moves the scale; all target precisions use
+ * the same aligned magnitude and retain the same discarded information. */
+static inline uint64_t ks_mean_aligned_bits(ks_u128 a, int bits, int neg,
+                                            int dbits, int scale, int out_bits)
+{
+    int precision = out_bits == 16 ? 11 : (out_bits == 32 ? 24 : 53);
+    int emin = out_bits == 16 ? -14 : (out_bits == 32 ? -126 : -1022);
+    int emax = out_bits == 16 ? 15 : (out_bits == 32 ? 127 : 1023);
+    ks_u128 aligned = a << (128 - bits);
+    int e = scale + bits - dbits;
+    if (e >= emin && e <= emax) {
+        ks_u128 fraction = aligned ^ ((ks_u128)1 << 127);
+        fraction += (((ks_u128)1 << (127 - precision)) - 1)
+                    + ((aligned >> (128 - precision)) & 1);
+        uint64_t head = ((uint64_t)neg << (out_bits - 1))
+                        | ((uint64_t)(e + emax) << (precision - 1));
+        return head + (uint64_t)(fraction >> (128 - precision));
+    }
+    return ks_finish_bits(aligned >> 74, (aligned << 54) != 0, 1, 1,
+                          scale + bits - 54 - (dbits - 1), neg, out_bits);
+}
+#endif
+
 static inline int ks_mean_round_u128(ks_u128 sum, uint64_t den, int dbits,
                                      int scale, double *out)
 {
@@ -935,23 +959,9 @@ static inline int ks_mean_round_u128(ks_u128 sum, uint64_t den, int dbits,
     }
     int bits = ahi ? (128 - ks_clz64(ahi)) : (64 - ks_clz64(alo));
 #if defined(__SIZEOF_INT128__) && !defined(KSTAT_PORTABLE)
-    /* A power-of-two denominator changes only the scale. Keep one
-     * rounding bit and whether any lower bit is set. */
     if (!(den & (den - 1))) {
-        ks_u128 aligned = a << (128 - bits);
-        int e = scale + bits - dbits;
-        if (e >= -1022 && e <= 1023) {
-            /* Remove the leading one before adding a half step less
-             * one, plus the retained parity. The resulting carry
-             * belongs to the exponent, even at the last finite bin. */
-            ks_u128 fraction = aligned ^ ((ks_u128)1 << 127);
-            fraction += (((ks_u128)1 << 74) - 1) + ((aligned >> 75) & 1);
-            uint64_t head = ((uint64_t)neg << 63) | ((uint64_t)(e+1023) << 52);
-            *out = ks_real(head + (uint64_t)(fraction >> 75));
-            return 1;
-        }
-        return ks_finish(aligned >> 74, (aligned << 54) != 0, 1, 1,
-                         scale + bits - 54 - (dbits - 1), neg, out);
+        *out = ks_real(ks_mean_aligned_bits(a, bits, neg, dbits, scale, 64));
+        return 1;
     }
 #endif
     int cut = bits - dbits - 54;
@@ -980,19 +990,7 @@ static inline uint64_t ks_mean_narrow_bits(ks_u128 sum, uint64_t den, int dbits,
         uint64_t hi = ks_u128_hi(magnitude), lo = ks_u128_lo(magnitude);
         if (!hi && !lo) return 0;
         int bits = hi ? 128 - ks_clz64(hi) : 64 - ks_clz64(lo);
-        int precision = out_bits == 16 ? 11 : 24;
-        int emin = out_bits == 16 ? -14 : -126;
-        int emax = out_bits == 16 ? 15 : 127;
-        int e = scale + bits - dbits;
-        if (e >= emin && e <= emax) {
-            ks_u128 aligned = magnitude << (128 - bits);
-            ks_u128 fraction = aligned ^ ((ks_u128)1 << 127);
-            fraction += (((ks_u128)1 << (127 - precision)) - 1)
-                        + ((aligned >> (128 - precision)) & 1);
-            uint64_t head = ((uint64_t)neg << (out_bits - 1))
-                            | ((uint64_t)(e + emax) << (precision - 1));
-            return head + (uint64_t)(fraction >> (128 - precision));
-        }
+        return ks_mean_aligned_bits(magnitude, bits, neg, dbits, scale, out_bits);
     }
 #endif
     return ks_round_bits(ks_extend(sum), den, dbits, scale, out_bits);
