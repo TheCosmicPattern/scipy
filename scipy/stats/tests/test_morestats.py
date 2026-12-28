@@ -4667,23 +4667,26 @@ if probe_flag:
     def test_peak_retry_uses_observed_block_and_suffix(self, xp):
         # The upper outlier can be inside a completed block; a larger
         # unvisited value, signed zeros and the scalar tail still participate.
-        for n in (2049, 4096, 65539):
-            for pos in (n//4+2, n//2+2, n-2):
-                for sign in (-1., 1.):
-                    row = np.ones(n)
-                    row[::3] = 0.
-                    row[1::6] = -0.
-                    row[160] = -8.
-                    row[pos] = sign*1024.
-                    row[-1] = -sign*2048.
-                    ints = row.astype(np.int64)
-                    s = int(ints.sum())
-                    q = int((ints*ints).sum())
-                    want = np.array([float(Fraction(s, n)),
-                                     float(Fraction(n*q-s*s, n*(n-1)))])
-                    for data in (row, row[::-1], np.repeat(row, 2)[::2]):
-                        got = np.array([stats.kstat(data, 1), stats.kstat(data, 2)])
-                        assert_equal(got.view('u8'), want.view('u8'))
+        for dtype, word in ((np.float16, 'u2'), (np.float32, 'u4'),
+                            (np.float64, 'u8')):
+            for n in (2049, 4096, 65539):
+                for pos in (n//4+2, n//2+2, n-2):
+                    for sign in (-1., 1.):
+                        row = np.ones(n, dtype=dtype)
+                        row[::3] = 0.
+                        row[1::6] = -0.
+                        row[160] = -8.
+                        row[pos] = sign*1024.
+                        row[-1] = -sign*2048.
+                        ints = row.astype(np.int64)
+                        s = int(ints.sum())
+                        q = int((ints*ints).sum())
+                        want = np.array([float(Fraction(s, n)),
+                                         float(Fraction(n*q-s*s, n*(n-1)))],
+                                        dtype=dtype)
+                        for data in (row, row[::-1], np.repeat(row, 2)[::2]):
+                            got = np.array([stats.kstat(data, 1), stats.kstat(data, 2)])
+                            assert_equal(got.view(word), want.view(word))
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_peak_retry_varied_occurrences(self, xp):
@@ -4715,6 +4718,28 @@ if probe_flag:
                         assert got[0] == np.inf and np.isnan(got[1])
                     else:
                         assert np.isnan(got[0]) and np.isnan(got[1])
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_narrow_peak_return_with_subnormal_occurrences(self, xp):
+        rng = np.random.default_rng(318092)
+        for dtype, word, p, emin, emax in ((np.float16, 'u2', 11, -14, 15),
+                                           (np.float32, 'u4', 24, -126, 127)):
+            tiny = np.nextafter(dtype(0), dtype(1), dtype=dtype)
+            for n in (129, 1025, 4096, 4097):
+                for j in range(3):
+                    row = rng.integers(-32, 33, n).astype(dtype)
+                    row[::7], row[1::11] = 0., -0.
+                    row[2] = (-1.)**j * tiny
+                    exponent = (6+j) if dtype == np.float16 else (20+j)
+                    row[n//4], row[-1] = 2.**exponent, -2.**(exponent+1)
+                    vals = [Fraction(float(x)) for x in row]
+                    s = sum(vals)
+                    q = sum(x*x for x in vals)
+                    expected = (s/n, (n*q-s*s)/(n*(n-1)))
+                    for data in (row, row[::-1], np.repeat(row, 2)[::2]):
+                        for order, exact in enumerate(expected, 1):
+                            got = np.asarray(stats.kstat(data, order))
+                            assert int(got.view(word)) == _rn_even_bits(exact, p, emin, emax)
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_zero_samples_recover_later_scale(self, xp):
