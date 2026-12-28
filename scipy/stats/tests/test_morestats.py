@@ -4720,6 +4720,90 @@ if probe_flag:
                         assert np.isnan(got[0]) and np.isnan(got[1])
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_narrow_mean_midpoint_keeps_relation(self, xp):
+        # The same binary64 midpoint can describe an exact tie or values on
+        # either side. Preserve both parities and signs on the original row.
+        for dtype, word, p, emin, emax, exponent in (
+                (np.float16, 'u2', 11, -14, 15, -14),
+                (np.float32, 'u4', 24, -126, 127, -26)):
+            base = dtype(2.**exponent)
+            steps = (np.nextafter(base, dtype(-np.inf)), base,
+                     np.nextafter(base, dtype(np.inf)))
+            for n in (256, 512, 1024):
+                for count in (n//4, 3*n//4):
+                    for low in steps:
+                        row = np.ones(n, dtype=dtype)
+                        row[2:2+count] = np.nextafter(dtype(1), dtype(np.inf))
+                        row[0], row[1] = low, -base
+                        for sign in (1, -1):
+                            values = row * dtype(sign)
+                            exact = sum(Fraction(float(x)) for x in values)/n
+                            want = _rn_even_bits(exact, p, emin, emax)
+                            for data in (values, values[::-1], np.repeat(values, 2)[::2]):
+                                got = np.asarray(stats.kstat(data, 1))
+                                assert int(got.view(word)) == want
+                # The direct homogeneous mean path has its own retained sum.
+                row = np.ones(n, dtype=dtype)
+                row[:n//2] = np.nextafter(dtype(1), dtype(np.inf))
+                for sign in (1, -1):
+                    values = row * dtype(sign)
+                    exact = sum(Fraction(float(x)) for x in values)/n
+                    want = _rn_even_bits(exact, p, emin, emax)
+                    assert int(np.asarray(stats.kstat(values, 1)).view(word)) == want
+            # Odd denominators reach the general quotient rather than the
+            # power-of-two mean shortcut. Build both endpoint parities from
+            # the desired midpoint and verify the residual is representable.
+            for n in (129, 257, 511, 1023):
+                for parity in (0, 1):
+                    lower = dtype((n-2)/n)
+                    if int(np.asarray(lower).view(word)) & 1 != parity:
+                        lower = np.nextafter(lower, dtype(np.inf))
+                    upper = np.nextafter(lower, dtype(np.inf))
+                    residual = n*(Fraction(float(lower)) + Fraction(float(upper)))/2 - (n-2)
+                    first = dtype(float(residual))
+                    second = dtype(float(residual - Fraction(float(first))))
+                    assert Fraction(float(first)) + Fraction(float(second)) == residual
+                    row = np.ones(n, dtype=dtype)
+                    row[:2] = (first, second)
+                    for sign in (1, -1):
+                        values = row * dtype(sign)
+                        exact = sum(Fraction(float(x)) for x in values)/n
+                        want = _rn_even_bits(exact, p, emin, emax)
+                        assert int(np.asarray(stats.kstat(values, 1)).view(word)) == want
+            if dtype is np.float32:
+                # The tiny value falls outside the field lattice. Its side
+                # remains unknown to the fast path and must not become a tie.
+                tiny = np.nextafter(dtype(0), dtype(1))
+                for n in (256, 512, 1024):
+                    for count in (n//4, 3*n//4):
+                        for tail_sign in (-1, 1):
+                            row = np.ones(n, dtype=dtype)
+                            row[2:2+count] = np.nextafter(dtype(1), dtype(np.inf))
+                            row[:2] = (tail_sign*tiny, dtype(0))
+                            for sign in (-1, 1):
+                                values = row * dtype(sign)
+                                exact = sum(Fraction(float(x)) for x in values)/n
+                                want = _rn_even_bits(exact, p, emin, emax)
+                                for data in (values, values[::-1], np.repeat(values, 2)[::2]):
+                                    got = np.asarray(stats.kstat(data, 1))
+                                    assert int(got.view(word)) == want
+                # The binary64 enclosure can straddle its own midpoint even
+                # though both ends select the same requested binary32 value.
+                for n in (256, 512, 1024):
+                    stepped = np.array([base], dtype=dtype).view('u4')
+                    stepped[0] += n//32
+                    for tail_sign in (-1, 1):
+                        row = np.ones(n, dtype=dtype)
+                        row[:3] = (stepped.view(dtype)[0], -base, tail_sign*tiny)
+                        for sign in (-1, 1):
+                            values = row * dtype(sign)
+                            exact = sum(Fraction(float(x)) for x in values)/n
+                            want = _rn_even_bits(exact, p, emin, emax)
+                            for data in (values, values[::-1], np.repeat(values, 2)[::2]):
+                                got = np.asarray(stats.kstat(data, 1))
+                                assert int(got.view(word)) == want
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_narrow_subnormal_occurrences_return(self, xp):
         # Every half-precision subnormal, and binary32 subnormals on both
         # sides of each possible leading-bit position, survive the public
