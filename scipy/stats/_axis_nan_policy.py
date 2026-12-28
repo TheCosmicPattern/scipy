@@ -420,6 +420,9 @@ def _axis_nan_policy_factory(tuple_to_result, default_axis=0,
         decorator overrides the function's behavior for multimensional input.
         Use ``'nan_propagation': False`` to ensure that the decorator does not
         override the function's behavior for ``nan_policy='propagate'``.
+        An optional ``'propagates_nan'`` predicate describes when the
+        single-sample reduction itself propagates NaNs. It receives the
+        normalized sample and the function arguments except for axis.
     """
     # Specify which existing behaviors the decorator must override
     temp = override or {}
@@ -441,11 +444,96 @@ def _axis_nan_policy_factory(tuple_to_result, default_axis=0,
         is_too_small = too_small
 
     def axis_nan_policy_decorator(hypotest_fun_in):
+        # The callable's argument names and positional limit are invariant.
+        # The actual number of samples can still vary from call to call.
+        sig = inspect.signature(hypotest_fun_in)
+        parameters_in = list(sig.parameters)
+        has_varargs = any(
+            p.kind is inspect.Parameter.VAR_POSITIONAL
+            for p in sig.parameters.values()
+        )
+        maxarg = (
+            np.inf if has_varargs else sum(
+                p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                           inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                for p in sig.parameters.values()
+            )
+        )
+        pos_params = () if has_varargs else tuple(parameters_in[:maxarg])
+        axis_pos = pos_params.index('axis') if 'axis' in pos_params else maxarg + 1
+        nan_pos = (pos_params.index('nan_policy')
+                   if 'nan_policy' in pos_params else maxarg + 1)
+        keep_pos = (pos_params.index('keepdims')
+                    if 'keepdims' in pos_params else maxarg + 1)
+        special_pos = min(axis_pos, nan_pos, keep_pos)
+        fast_single = (
+            n_samples == 1
+            and not has_varargs
+            and not kwd_samples
+            and not callable(n_outputs)
+            and not callable(too_small)
+            and 'axis' in parameters_in
+            and not override['vectorization']
+        )
+        check_nans = bool(override['nan_propagation'])
+        propagates_nan = override.get('propagates_nan')
+
         @wraps(hypotest_fun_in)
         def axis_nan_policy_wrapper(*args, _no_deco=False, **kwds):
 
             if _no_deco:  # for testing, decorator does nothing
                 return hypotest_fun_in(*args, **kwds)
+
+            # Fast path for the common single-ndarray NumPy case
+            # (nan_policy='propagate', keepdims=False, non-empty numeric array,
+            # scalar or None axis, and no NaNs requiring slice-wise propagation).
+            if (fast_single and args
+                    and (type(args[0]) is np.ndarray
+                         or (propagates_nan is not None and type(args[0]) is np.memmap))
+                    and len(args) <= min(special_pos, maxarg)):
+                sample = args[0]
+                kind = sample.dtype.kind
+                if sample.ndim >= 1 and sample.size > 0 and kind in 'biufc':
+                    collision = False
+                    if kwds:
+                        for p_name in pos_params[:len(args)]:
+                            if p_name in kwds:
+                                collision = True
+                                break
+                    if (not collision
+                            and kwds.get('nan_policy', 'propagate') == 'propagate'
+                            and kwds.get('keepdims', False) is False):
+                        ax = kwds.get('axis', default_axis)
+                        ro = None
+                        if ax is None:
+                            ro = sample if sample.ndim == 1 else sample.reshape(-1)
+                        elif (isinstance(ax, (int, np.integer))
+                              and not isinstance(ax, bool)
+                              and -sample.ndim <= int(ax) < sample.ndim):
+                            ax_i = int(ax)
+                            ro = (sample if (ax_i == -1 or ax_i == sample.ndim - 1)
+                                  else np.moveaxis(sample, ax_i, -1))
+                        if ro is not None and ro.shape[-1] > too_small:
+                            fwd = None
+                            if kwds and not (len(kwds) == 1 and 'axis' in kwds):
+                                fwd = {k: v for k, v in kwds.items()
+                                       if k not in ('axis', 'nan_policy', 'keepdims')}
+                            if ro.flags.writeable:
+                                ro = ro.view()
+                                ro.flags.writeable = False
+                            scan = check_nans and kind in 'fc'
+                            if scan and propagates_nan is not None:
+                                if not fwd:
+                                    scan = not propagates_nan(ro, *args[1:])
+                                elif all(k in parameters_in for k in fwd):
+                                    scan = not propagates_nan(ro, *args[1:], **fwd)
+                            if not scan or not _contains_nan(ro, 'propagate'):
+                                if not fwd:
+                                    res = hypotest_fun_in(ro, *args[1:], axis=-1)
+                                else:
+                                    res = hypotest_fun_in(ro, *args[1:], axis=-1, **fwd)
+                                res = result_to_tuple(res, n_outputs)
+                                return tuple_to_result(*res)
 
             # For now, skip the decorator entirely if using array API. In the future,
             # we'll probably want to use it for `keepdims`, `axis` tuples, etc.
@@ -473,15 +561,13 @@ def _axis_nan_policy_factory(tuple_to_result, default_axis=0,
             # dealt with separately.
 
             # Check for intersection between positional and keyword args
-            params = list(inspect.signature(hypotest_fun_in).parameters)
+            params = parameters_in
             if n_samples is None:
                 # Give unique names to each positional sample argument
                 # Note that *args can't be provided as a keyword argument
                 params = [f"arg{i}" for i in range(len(args))] + params[1:]
 
             # raise if there are too many positional args
-            maxarg = (np.inf if inspect.getfullargspec(hypotest_fun_in).varargs
-                      else len(inspect.getfullargspec(hypotest_fun_in).args))
             if len(args) > maxarg:  # let the function raise the right error
                 hypotest_fun_in(*args, **kwds)
 
@@ -552,23 +638,41 @@ def _axis_nan_policy_factory(tuple_to_result, default_axis=0,
                     # all the dimensions are reduced.
                     n_dims = max([xp.asarray(sample).ndim for sample in samples])
                     reduced_axes = tuple(range(n_dims))
-                samples = [xp_ravel(sample) for sample in samples]
+                if (len(samples) == 1 and type(samples[0]) is np.ndarray
+                        and samples[0].ndim == 1):
+                    samples = [np.broadcast_to(samples[0], samples[0].shape)]
+                else:
+                    samples = [xp_ravel(sample) for sample in samples]
             else:
                 # don't ignore any axes when broadcasting if paired
-                samples = _broadcast_arrays(samples, axis=axis if not paired else None)
-                axis = (axis,) if np.isscalar(axis) else axis
-                n_axes = len(axis)
-                # move all axes in `axis` to the end to be raveled
-                samples = [xp.moveaxis(sample, axis, tuple(range(-len(axis), 0)))
-                           for sample in samples]
-                shapes = [sample.shape for sample in samples]
-                # New shape is unchanged for all axes _not_ in `axis`
-                # At the end, we append the product of the shapes of the axes
-                # in `axis`. Appending -1 doesn't work for zero-size arrays!
-                new_shapes = [shape[:-n_axes] + (math.prod(shape[-n_axes:]),)
-                              for shape in shapes]
-                samples = [xp.reshape(sample, new_shape)
-                           for sample, new_shape in zip(samples, new_shapes)]
+                # A single plain ndarray already has its broadcast shape. Using
+                # broadcast_to preserves _broadcast_arrays' read-only view
+                # semantics without copying; tuple/invalid axes take the usual path.
+                if (len(samples) == 1
+                        and isinstance(axis, (int, np.integer))
+                        and not isinstance(axis, bool)
+                        and type(samples[0]) is np.ndarray
+                        and -samples[0].ndim <= int(axis) < samples[0].ndim):
+                    axis = int(axis)
+                    sample = np.broadcast_to(samples[0], samples[0].shape)
+                    if axis != -1 and axis != sample.ndim - 1:
+                        sample = np.moveaxis(sample, axis, -1)
+                    samples = [sample]
+                else:
+                    samples = _broadcast_arrays(samples, axis=None if paired else axis)
+                    axis = (axis,) if np.isscalar(axis) else axis
+                    n_axes = len(axis)
+                    # move all axes in `axis` to the end to be raveled
+                    samples = [xp.moveaxis(sample, axis, tuple(range(-len(axis), 0)))
+                               for sample in samples]
+                    shapes = [sample.shape for sample in samples]
+                    # New shape is unchanged for all axes _not_ in `axis`
+                    # At the end, we append the product of the shapes of the axes
+                    # in `axis`. Appending -1 doesn't work for zero-size arrays!
+                    new_shapes = [shape[:-n_axes] + (math.prod(shape[-n_axes:]),)
+                                  for shape in shapes]
+                    samples = [xp.reshape(sample, new_shape)
+                               for sample, new_shape in zip(samples, new_shapes)]
             axis = -1  # work over the last axis
 
             NaN = _get_nan(*samples) if samples else xp.nan
@@ -665,11 +769,10 @@ def _axis_nan_policy_factory(tuple_to_result, default_axis=0,
                 res = _add_reduced_axes(res, reduced_axes, keepdims, xp=xp)
                 return tuple_to_result(*res)
 
-            # otherwise, concatenate all samples along axis, remembering where
-            # each separate sample begins
-            lengths = np.array([sample.shape[axis] for sample in samples])
-            split_indices = np.cumsum(lengths)
-            x = _broadcast_concatenate(samples, axis, paired=paired)
+            # Avoid copying a single array just to check it for NaNs.
+            single = len(samples) == 1 and type(samples[0]) is np.ndarray
+            x = (samples[0] if single
+                 else _broadcast_concatenate(samples, axis, paired=paired))
 
             # Addresses nan_policy == "raise"
             if nan_policy != 'propagate' or override['nan_propagation']:
@@ -682,6 +785,12 @@ def _axis_nan_policy_factory(tuple_to_result, default_axis=0,
                 res = result_to_tuple(res, n_out)
                 res = _add_reduced_axes(res, reduced_axes, keepdims, xp=xp)
                 return tuple_to_result(*res)
+
+            # Only the slice-by-slice path needs writable concatenated
+            # storage and the offsets of the individual samples.
+            split_indices = np.cumsum([sample.shape[axis] for sample in samples])
+            if single:
+                x = _broadcast_concatenate(samples, axis, paired=paired)
 
             # Addresses nan_policy == "omit"
             if contains_nan and nan_policy == 'omit':
@@ -746,7 +855,6 @@ def _axis_nan_policy_factory(tuple_to_result, default_axis=0,
         doc = str(doc).split("\n", 1)[1].lstrip(" \n")  # remove signature
         axis_nan_policy_wrapper.__doc__ = str(doc)
 
-        sig = inspect.signature(axis_nan_policy_wrapper)
         parameters = sig.parameters
         parameter_list = list(parameters.values())
         if 'axis' not in parameters:
