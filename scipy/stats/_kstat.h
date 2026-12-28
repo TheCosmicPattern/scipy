@@ -2388,15 +2388,17 @@ retry_fields:
 #ifdef KS_MEAN8
         const uint64_t limit = base + ((uint64_t)32 << 52);
         int pos = end & ~7;
-        int m_tails = ks_mean8(row + start, pos - start, h, hl, base, &a, &b);
-        int high_exc = m_tails < 0;
-        if (!high_exc) {
-            tails += m_tails;
-        }
+        uint64_t block_peak = 0;
+        int m_tails = 0;
+        ks_mean_guard8(row + start, pos - start, base, h, hl, &a, &b,
+                       &block_peak, &m_tails);
+        int high_exc = block_peak >= limit;
+        tails += m_tails;
         for (int i = pos; i < end; ++i) {
             uint64_t w = row[i];
             uint64_t aw = w & (UINT64_MAX >> 1);
             high_exc |= aw >= limit;
+            block_peak = aw > block_peak ? aw : block_peak;
             tails += (aw != 0) & (aw < base);
             double x = ks_real(w);
             double hi = h + x;
@@ -2406,11 +2408,10 @@ retry_fields:
         if (high_exc) {
             if (!exact_peak) {
                 exact_peak = 1;
-                peak = 0;
-                /* Earlier accepted blocks are strictly below the limit.
-                 * This block contains an outlier at or above that limit,
-                 * so only it and the unvisited suffix can hold the peak. */
-                for (int i = start; i < n; ++i) {
+                /* The current block's admitted loads already supplied its
+                 * peak exponent; only an unvisited suffix can exceed it. */
+                peak = block_peak << 1;
+                for (int i = end; i < n; ++i) {
                     uint64_t w = row[i] << 1;
                     peak = w > peak ? w : peak;
                 }
