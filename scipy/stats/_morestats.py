@@ -32,7 +32,7 @@ from scipy._lib._array_api import (
 )
 
 from ._ansari_swilk_statistics import gscale
-from ._kstat import _kstat
+from ._kstat import _kstat, _window_layout
 from . import _stats_py, _wilcoxon
 from ._stats_py import (_get_pvalue, SignificanceResult, _SimpleExponential,
                         _SimpleNormal, _SimpleChi2, _SimpleF, _demean)
@@ -360,7 +360,14 @@ def _use_scaled_kstat(data, order, axis, xp):
 
 @xp_capabilities(marray=True)
 @_axis_nan_policy_factory(
-    lambda x: x, result_to_tuple=lambda x, _: (x,), n_outputs=1, default_axis=None
+    lambda x: x, result_to_tuple=lambda x, _: (x,), n_outputs=1, default_axis=None,
+    # The binary64 mean and full-width rolling reductions classify
+    # NaNs themselves, including on fallback from a rejected prefix.
+    override={'propagates_nan': lambda data, n=2: (
+        data.dtype == np.float64 and type(n) is int
+        and ((n == 1 and data.ndim <= 2)
+             or (2 <= n <= 4 and _window_layout(data) and data.shape[-1] >= n))
+    )}
 )
 def kstat(data, n=2, *, axis=None):
     r"""
@@ -478,7 +485,11 @@ def kstat(data, n=2, *, axis=None):
 
 @xp_capabilities(marray=True)
 @_axis_nan_policy_factory(
-    lambda x: x, result_to_tuple=lambda x, _: (x,), n_outputs=1, default_axis=None
+    lambda x: x, result_to_tuple=lambda x, _: (x,), n_outputs=1, default_axis=None,
+    override={'propagates_nan': lambda data, n=2: (
+        data.dtype == np.float64 and type(n) is int and n in (1, 2)
+        and _window_layout(data) and data.shape[-1] >= 2*n
+    )}
 )
 def kstatvar(data, n=2, *, axis=None):
     r"""Return an unbiased estimator of the variance of the k-statistic.

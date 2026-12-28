@@ -2867,6 +2867,2018 @@ if probe_flag:
                     pub = stats.kstat(arr, order, axis=-1)
                     assert pub.shape == shape[:-1] and pub.dtype == out_dt
 
+    @skip_xp_backends(np_only=True, reason="exact NumPy integer reduction")
+    @pytest.mark.parametrize("shift", [0, 2**57])
+    def test_integer_pair_assignment(self, shift, xp):
+        b = 2**56
+        x = np.array([[-b-1, -b+1, b-3, b+3],
+                      [-b-3, -b+3, b-1, b+1],
+                      [-b-3, -b-1, b+1, b+3]], dtype=np.int64)
+        assert_equal(stats.kstat(x+shift, n=3, axis=1), [32.*b, -32.*b, 0.])
+
+    @skip_xp_backends(np_only=True, reason="exact NumPy integer reduction")
+    @pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+    def test_integer_endpoints(self, dtype, xp):
+        low, high = np.iinfo(dtype).min, np.iinfo(dtype).max
+        x = np.array([low, low+1, high-3, high], dtype=dtype)
+        for r in (3, 4):
+            x[-2] = high-r
+            expected = (r*r-1)*(2*(high-low)-1-r) / 4
+            assert_equal(stats.kstat(x, n=3), expected)
+
+    @skip_xp_backends(np_only=True, reason="integer observations before conversion")
+    def test_two_levels(self, xp):
+        n = 257
+        for k in (1, 120, 123, 128, 129, 134, 137, 256):
+            row = [0]*(n-k) + [3]*k
+            for last in (3, 2):
+                row[-1] = last
+                _, _, k3, k4, _, v2 = _exact_kstat_ref(row)
+                x = np.array(row, dtype=np.int64) + 2**60
+                for data in (x, x[::-1]):
+                    assert_equal(stats.kstat(data, 3), float(k3))
+                    assert_equal(stats.kstat(data, 4), float(k4))
+                    assert_equal(stats.kstatvar(data, 2), float(v2))
+
+    @skip_xp_backends(np_only=True, reason="integer carries before NumPy promotion")
+    @pytest.mark.parametrize("size", [5, 7, 129])
+    @pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+    def test_full_integer_range(self, size, dtype, xp):
+        info = np.iinfo(dtype)
+        x = np.full(size, info.min, dtype=dtype)
+        x[-1] = info.max
+        gap = int(info.max) - int(info.min)
+        for j in (2, 3, 4):
+            assert_equal(stats.kstat(x, j), gap**j / size)
+        assert_equal(stats.kstatvar(x, 1), gap**2 / size**2)
+        assert_equal(stats.kstatvar(x, 2), gap**4 / size**2)
+
+    def test_balanced_variance(self, xp):
+        n = 100000
+        t = 1.e72
+        x = xp.asarray([-t, t]*(n//2), dtype=xp.float64)
+        expected = -2*n*t**4 / ((n-1)**2*(n-3))
+        xp_assert_close(stats.kstatvar(x, 2), xp.asarray(expected, dtype=xp.float64),
+                        rtol=1e-10)
+
+    @skip_xp_backends(np_only=True, reason="rounding of individual binary64 terms")
+    @pytest.mark.parametrize("e", [32, 340])
+    def test_eight_observations(self, e, xp):
+        t = 2.**e
+        x = np.tile([0., 0., 0., t, 2*t, 3*t, 3*t, 3*t], (3, 1))
+        x[:, 0] = np.array([70., 0., -70.])*2.**(-3*e)
+        for j in (1, 2, 4):
+            values = stats.kstat(x, j, axis=-1)
+            assert_equal(values, values[1])
+        assert_equal(stats.kstatvar(x, 2, axis=-1), [-1., 0., 1.])
+        assert np.count_nonzero(stats.kstat(x, 3, axis=-1)) == 2
+
+    @skip_xp_backends(np_only=True, reason="binary64 rounding of all four orders")
+    @pytest.mark.parametrize("e", [32, 200])
+    def test_eight_asymmetric(self, e, xp):
+        x = np.tile([0., 6., 12., 20., 114., 114., 140., 162.], (3, 1)) * 2.**e
+        x[:, 0] = np.array([-105., 0., 105.]) * 2.**(-3*e)
+        for data in (x, x[:, ::-1], x[:, [5, 0, 4, 7, 1, 3, 6, 2]]):
+            for j, v in enumerate((71., 4584., 360704/7, -336208896/7), 1):
+                assert_equal(stats.kstat(data, j, axis=1), v * 2.**(j*e))
+            assert_equal(stats.kstatvar(data, 2, axis=1), [520852., 0., -520852.])
+
+    @skip_xp_backends(np_only=True, reason="exact NumPy integers before conversion")
+    def test_signed_variance_at_offset(self, xp):
+        x = np.array([[0, 4, 0, 6, 39, 35, 39, 33],
+                      [0, 0, 0, 13, 39, 39, 39, 26],
+                      [0, 18, 0, -1, 39, 21, 39, 40]], dtype=np.int64)
+        for data in (x, 2**60 - x, x - 2**60, 2**55 + x):
+            assert_equal(stats.kstat(data, 2, axis=1), [338.]*3)
+            assert_equal(stats.kstatvar(data, 2, axis=1), [-3696., 0., 2016.])
+
+    def test_joint_bit_incidence(self, xp):
+        x = xp.asarray([[0, 3, 5, 6], [1, 2, 4, 7]], dtype=xp.float64)
+        xp_assert_close(stats.kstat(x, 3, axis=1),
+                        xp.asarray([-16., 16.], dtype=xp.float64))
+        y = xp.asarray([[0, 3, 5, 6, 9, 10, 12, 15],
+                        [1, 2, 4, 7, 8, 11, 13, 14]], dtype=xp.float64)
+        ref = xp.asarray([-14312/35, -32744/35], dtype=xp.float64)
+        xp_assert_close(stats.kstat(y, 4, axis=1), ref)
+
+    @skip_xp_backends(np_only=True, reason="ks_compact 18-bit & ks_emit 320-bit bounds")
+    def test_compact_18bit_and_emit_320bit_overflow_boundaries(self, xp):
+        # 1. ks_compact 18-bit-span boundary (x_i = 2**18 - 1 = 262143) across
+        #    n in (12, 18, 32, 128), where 64-bit e and 4*e would overflow.
+        hi18 = (1 << 18) - 1
+        for n in (12, 18, 32, 128):
+            for pat in (
+                [0] * (n - 1) + [hi18],
+                [hi18] * (n - 1) + [0],
+                [0, 1, hi18 - 1, hi18] * (n // 4) + [hi18] * (n % 4),
+            ):
+                arr = np.array(pat, dtype=np.int64) + np.int64(1 << 58)
+                _, _, k3, k4, _, v2 = _exact_kstat_ref(arr)
+                assert int(stats.kstat(arr, 3).view(np.uint64)) == _rn_even_bits(
+                    k3, 53, -1022, 1023
+                )
+                assert int(stats.kstat(arr, 4).view(np.uint64)) == _rn_even_bits(
+                    k4, 53, -1022, 1023
+                )
+                assert int(stats.kstatvar(arr, 2).view(np.uint64)) == _rn_even_bits(
+                    v2, 53, -1022, 1023
+                )
+
+        # 2. ks_emit / ks_short / ks_windows 17-octave span boundary at n = 128
+        #    (M = (2 - 2**-52) * 2**17, unit = 2**-52, |v_i| < 2**70), where
+        #    left * f and right * dd reach 322..323 bits and require 6 limbs.
+        m_hi = float.fromhex("0x1.fffffffffffffp+17")
+        stream = np.array(
+            [m_hi] * 96 + [-m_hi] * 31 + [1.0, -m_hi, m_hi] + [m_hi] * 12,
+            dtype=np.float64,
+        )
+        for row in (
+            stream[:128],
+            np.array([m_hi] * 108 + [-m_hi] * 19 + [1.0], dtype=np.float64),
+            np.array([m_hi] * 64 + [-m_hi] * 63 + [1.0], dtype=np.float64),
+        ):
+            _, _, k3, k4, _, v2 = _exact_kstat_ref(row)
+            assert int(stats.kstat(row, 3).view(np.uint64)) == _rn_even_bits(
+                k3, 53, -1022, 1023
+            )
+            assert int(stats.kstat(row, 4).view(np.uint64)) == _rn_even_bits(
+                k4, 53, -1022, 1023
+            )
+            assert int(stats.kstatvar(row, 2).view(np.uint64)) == _rn_even_bits(
+                v2, 53, -1022, 1023
+            )
+
+        wins = np.lib.stride_tricks.sliding_window_view(stream, 128)
+        got_w4 = stats.kstat(wins, 4, axis=1)
+        got_wv2 = stats.kstatvar(wins, 2, axis=1)
+        for idx_w in range(wins.shape[0]):
+            _, _, _, k4, _, v2 = _exact_kstat_ref(wins[idx_w])
+            assert int(got_w4[idx_w].view(np.uint64)) == _rn_even_bits(
+                k4, 53, -1022, 1023
+            )
+            assert int(got_wv2[idx_w].view(np.uint64)) == _rn_even_bits(
+                v2, 53, -1022, 1023
+            )
+
+    @skip_xp_backends(np_only=True, reason="non-native byte order and strides")
+    @pytest.mark.parametrize("dtype", ["i1", "u1", "i2", "u2", "i4", "u4",
+                                       ">i8", ">u8", ">f8"])
+    @pytest.mark.parametrize("size", [2, 3, 4, 5, 10, 128, 129])
+    def test_strided_reductions(self, dtype, size, xp):
+        x = np.zeros((size, 3), dtype=dtype)
+        x[0] = [0, 1, 15]
+        x.flags.writeable = False
+        for j in range(1, min(4, size)+1):
+            ref = np.array([0., 1., 15.])**j / size
+            assert_equal(stats.kstat(x[::-1], j, axis=0), ref)
+            if j in (2, 4):
+                ref = np.array([0., 1., 15.])**j / size**2
+                assert_equal(stats.kstatvar(x, j//2, axis=0), ref)
+
+    @skip_xp_backends(np_only=True, reason="zero strides and output aliasing")
+    def test_repeated_axes(self, xp):
+        b = 2**60
+        x = np.array([0, 3, 5, 6], dtype=np.int64) + b
+        rows = np.broadcast_to(x, (7, 4))
+        out = stats.kstat(rows, 3, axis=1)
+        assert_equal(out, np.full(7, -16.))
+        out[0] = 0
+        assert out[1] == -16.
+        assert_equal(stats.kstat(rows, 3, axis=0), np.zeros(4))
+        assert_equal(stats.kstat(rows, 1, axis=0), x.astype(float))
+        assert_equal(stats.kstatvar(rows, 2, axis=1), np.full(7, 35/2))
+
+    @skip_xp_backends(np_only=True, reason="overlapping NumPy strides")
+    def test_overlapping_windows(self, xp):
+        data = np.array([0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 3], dtype=np.int64)
+        x = np.lib.stride_tricks.sliding_window_view(data + 2**60, 4)[::2]
+        assert_equal(stats.kstat(x, 2, axis=1)[:2], [0., 1/3])
+        for mask in range(32):
+            bits = (mask >> np.arange(5, dtype=np.int64)) & 1
+            rows = np.lib.stride_tricks.sliding_window_view(bits + 2**60, 4)
+            ones = np.array([bits[:-1].sum(), bits[1:].sum()])
+            assert_equal(stats.kstat(rows, 2, axis=1), ones*(4-ones)/12)
+        for f, orders in [(stats.kstat, (1, 2, 3, 4)), (stats.kstatvar, (1, 2))]:
+            for j in orders:
+                ref = f(x.copy(), j, axis=1)
+                for view in (x, x[:, ::-1]):
+                    assert_equal(f(view, j, axis=1), ref)
+                    assert_equal(f(view[::-1], j, axis=1), ref[::-1])
+
+    @skip_xp_backends(np_only=True, reason="binary64 batch midpoint decisions")
+    @pytest.mark.parametrize("size", [2, 10, 128, 1022, 1024, 4104])
+    def test_mean_fields(self, size, xp):
+        x = np.ones((129, size))
+        u = np.spacing(1.)
+        x[:, :size//2] += u
+        x[-1, -1] += u
+        expected = np.ones(len(x))
+        expected[-1] += u
+        for data, axis in [(x, -1), (x.T.copy(), 0)]:
+            data.flags.writeable = False
+            assert_equal(stats.kstat(data, 1, axis=axis), expected)
+            assert_equal(stats.kstat(-data, 1, axis=axis), -expected)
+            assert_equal(stats.kstat(data, 1, axis=axis, keepdims=True),
+                         np.expand_dims(expected, axis))
+
+    @skip_xp_backends(np_only=True, reason="NumPy batch admission and NaN policy")
+    def test_mean_exceptions(self, xp):
+        x = np.ones(32779)
+        for k in range(32768, len(x)):
+            x[k] = 2.**60
+            assert_equal(stats.kstat(x, 1), (2**60 + len(x)-1) / len(x))
+            x[k] = 1.
+        x = np.ones((129, 10))
+        x[-1, -1] = np.nan
+        out = stats.kstat(x, 1, axis=1)
+        assert_equal(out[:-1], np.ones(128))
+        assert np.isnan(out[-1])
+        assert_equal(stats.kstat(x, 1, axis=1, nan_policy='omit'), np.ones(129))
+        with pytest.raises(ValueError, match='nan'):
+            stats.kstat(x, 1, axis=1, nan_policy='raise')
+
+    @skip_xp_backends(np_only=True, reason="joint integer numerator")
+    @pytest.mark.parametrize("length", [129, 511, 512, 513, 1025, 4097, 8192, 8193])
+    def test_power_sum_boundaries(self, length, xp):
+        # Cross changes in field width and denominator precision. Use an
+        # asymmetric row so that reflection exchanges signs at order three.
+        x = ((np.arange(length) * 37 % 53) ** 2 - 500).astype(np.float64)
+        x[-1] += 2.**-36
+        ref = _exact_kstat_ref(x)
+        for sign in (-1, 1):
+            row = sign*x
+            assert_equal(stats.kstat(row, 3), float(sign*ref[2]))
+            assert_equal(stats.kstat(row, 4), float(ref[3]))
+            assert_equal(stats.kstatvar(row, 2), float(ref[5]))
+
+    @skip_xp_backends(np_only=True, reason="binary64 exponent guard")
+    def test_mean_repeated_exceptions(self, xp):
+        # Every SIMD lane, a complete tile, and the scalar remainder.
+        # The two exceptional words coincide, so XOR alone misses them.
+        n = 8207
+        for i in [*range(8), *range(8192, 8207)]:
+            x = np.ones(n)
+            j = 4072 + i % 8
+            for value in [2.**60, -2.**60, 2.**-80]:
+                x[i] = x[j] = value
+                expected = (n-2 + 2*Fraction(value)) / n
+                assert_equal(stats.kstat(x, 1), float(expected))
+            x[i] = x[j] = np.nan
+            x[16:18] = [np.inf, -np.inf]
+            with np.errstate(invalid='raise'):
+                assert np.isnan(stats.kstat(x, n=1, axis=-1))
+            with pytest.raises(ValueError, match='nan'):
+                stats.kstat(x, 1, nan_policy='raise')
+
+    @skip_xp_backends(np_only=True, reason="binary64 mapped storage")
+    def test_mean_mapped_changes_at_midpoint(self, xp, tmp_path):
+        n = 8192
+        path = tmp_path / 'observations'
+        data = np.memmap(path, dtype=np.float64, mode='w+', shape=(n,))
+        data[:] = 1.
+        data[0] += 2.**-40  # mean exactly halfway between 1 and its successor
+        data.flush()
+        mapped = np.memmap(path, dtype=np.float64, mode='r', shape=(n,))
+        view = np.asarray(mapped)
+        assert np.shares_memory(mapped, view)
+        # The address and endpoints stay fixed. The interior perturbation
+        # is representable and changes the side of the rounding boundary.
+        for a in [0., 1/32, 1/16, 0.25, 0.5, 0.75, 15/16, 31/32, 1.]:
+            data[1] = 1. + a*(1-a)*2.**-48
+            data.flush()
+            want = np.nextafter(1., 2.) if a*(1-a) > 1/32 else 1.
+            for x in (mapped, view, view.copy(), view[::-1]):
+                assert_equal(stats.kstat(x, 1), want)
+                assert_equal(stats.kstat(data=x, n=1, axis=0), want)
+
+    @skip_xp_backends(np_only=True, reason="mean call validation")
+    def test_mean_policy_fallbacks(self, xp):
+        x = np.array([1., np.nan, 3.])
+        assert_equal(stats.kstat(x, 1, nan_policy='omit'), 2.)
+        with pytest.raises(ValueError, match='nan'):
+            stats.kstat(x, 1, nan_policy='raise')
+        assert_equal(stats.kstat(x, 1, keepdims=True), [np.nan])
+        for kwds in [{'n': 1}, {'data': x}]:
+            with pytest.raises(TypeError):
+                stats.kstat(x, 1, **kwds)
+        with pytest.raises(TypeError):
+            stats.kstat(np.ones(3), 1, extra=0)
+        with pytest.raises(ValueError):
+            stats.kstat(x, 1, nan_policy='invalid')
+        with pytest.raises(np.exceptions.AxisError):
+            stats.kstat(x, 1, axis=1)
+
+    @skip_xp_backends(np_only=True, reason="binary64 midpoint decisions")
+    def test_dense_rounding_boundaries(self, xp):
+        step = np.spacing(1.)
+        x = np.ones((3, 256))
+        for row, k in zip(x, (127, 128, 129)):
+            row[-k:] += step
+        assert_equal(stats.kstat(x, 1, axis=1), [1., 1., 1. + step])
+        for row, k in zip(x, (127, 128, 129)):
+            v = (k*(256-k) / (256*255)) * step**2
+            assert_equal(stats.kstat(row), v)
+            assert_equal(stats.kstatvar(row, 1), v/256)
+
+        x = np.ones(256)
+        m = 2**27 - 1
+        x[-1] += m * 2.**-26
+        assert_equal(stats.kstat(x), m**2 / 2**60)
+        assert_equal(stats.kstatvar(x, 1), m**2 / 2**68)
+
+    @skip_xp_backends(np_only=True, reason="binary64 field admission")
+    def test_dense_tails_and_common_columns(self, xp):
+        x = np.tile([1., -1.], 4097)
+        tiny = 2.**-200
+        x[4095:4097] = [-tiny, 2*tiny]
+        for a in (x, x[::-1]):
+            assert_equal(stats.kstat(a, 1), tiny/x.size)
+            assert_equal(stats.kstat(a, 2), (x.size-2)/(x.size-1))
+        x.fill(-1.)
+        for last in (-1., -1.-2.**-52, -0., tiny):
+            x[-1] = last
+            gap = 1. + last
+            assert_equal(stats.kstat(x, 2), gap**2 / x.size)
+            assert_equal(stats.kstatvar(x, 1), gap**2 / x.size**2)
+
+    @skip_xp_backends(np_only=True, reason="NumPy errstate and NaN policy")
+    def test_late_exponent_and_nan(self, xp):
+        x = np.tile([1., -1.], 128)
+        x[-1] = -2.**-90
+        x[-2] = 2.**-89
+        for a in (x, x[::-1]):
+            assert_equal(stats.kstat(a, 1), 2.**-98)
+            assert_equal(stats.kstat(a, 2), 254/255)
+        x[-3:] = [np.inf, -np.inf, np.nan]
+        with np.errstate(invalid='raise'):
+            for order in (1, 2, 3, 4):
+                assert np.isnan(stats.kstat(x, order))
+            assert np.isnan(stats.kstatvar(x, 1))
+            assert np.isnan(stats.kstatvar(x, 2))
+        with pytest.raises(ValueError, match="1<=n<=4"):
+            stats.kstat(np.arange(8.), 5)
+        with pytest.raises(ValueError, match="nan"):
+            stats.kstat(x, 1, nan_policy='raise')
+        x[-3:] = [np.nan, 1., -1.]
+        assert_equal(stats.kstat(x, 1, nan_policy='omit'), 1/255)
+        for size, tail in [(257, [np.nan, np.inf, -np.inf, 2.]),
+                           (4099, [np.inf, -np.inf, np.nan, 2.])]:
+            a = np.ones(size)
+            a[-4:] = tail
+            with np.errstate(invalid='raise'):
+                for f in (stats.kstat, stats.kstatvar):
+                    for j in (1, 2):
+                        assert np.isnan(f(a, j))
+
+    @skip_xp_backends(np_only=True, reason="integer carry detection")
+    @pytest.mark.parametrize("dtype, base", [(np.int64, -2**31),
+                                             (np.uint64, 0)])
+    def test_integer_range_guard(self, dtype, base, xp):
+        x = np.full(257, base, dtype=dtype)
+        for gap in (1, 2**32 - 1, 2**32):
+            x[-1] = base + gap
+            diff = int(x[-1]) - base
+            assert_equal(stats.kstat(x), diff**2 / 257)
+            assert_equal(stats.kstatvar(x, 1), diff**2 / 257**2)
+
+    @skip_xp_backends(np_only=True, reason="NumPy errstate and NaN policy")
+    def test_infinite_mean_after_finite_overflow(self, xp):
+        from itertools import permutations
+
+        m = np.finfo(float).max
+        for tail in ([], [0.]):
+            rows = np.array(list(permutations([m, m, -m, -np.inf] + tail)))
+            with np.errstate(over='raise', invalid='raise'):
+                assert_equal(stats.kstat(rows, 1, axis=1), -np.inf)
+        x = np.array([[m, m, -np.inf, 0.], [-m, -m, np.inf, 0.]])
+        with np.errstate(over='raise', invalid='raise'):
+            for a in (x, x[:, ::-1]):
+                assert_equal(stats.kstat(a, 1, axis=1), [-np.inf, np.inf])
+                assert_equal(stats.kstat(a[0], 1), -np.inf)
+            x[:, -1] = np.nan
+            assert np.isnan(stats.kstat(x, 1, axis=1)).all()
+
+    @skip_xp_backends(np_only=True, reason="NumPy batch length boundary")
+    def test_integer_column_length_boundary(self, xp):
+        x = np.full((2**21, 4), 7, dtype=np.int64)
+        assert_equal(stats.kstat(x[:-1], 1, axis=0), [7.]*4)
+        x[-1, -1] += 1
+        assert_equal(stats.kstat(x, 1, axis=0), [7.]*3 + [7. + 2.**-21])
+
+    @skip_xp_backends(np_only=True, reason="binary64 field collisions")
+    def test_small_input_decides_third_sign(self, xp):
+        n = 259
+        x = np.zeros((3, n))
+        x[:, :2] = [1., -1.]
+        x[:, -1] = [-2.**-100, 0., 2.**-100]
+        numerator = 6*n*2**200 - (n-1)*(n-2)
+        expected = numerator / (n*(n-1)*(n-2)*2**300)
+        assert_equal(stats.kstat(x, 3, axis=1), [expected, 0., -expected])
+
+    @skip_xp_backends(np_only=True, reason="NumPy tile boundary")
+    def test_high_order_tile_boundary(self, xp):
+        n = 2**20 + 1
+        x = np.zeros(n)
+        x[0], x[-1] = 1., 2.
+        expected = 9*(n-3)/(n*(n-1))
+        assert_equal(stats.kstat(x, 3), expected)
+        assert_equal(stats.kstat(-x, 3), -expected)
+
+    @skip_xp_backends(np_only=True, reason="NumPy integer and fraction words")
+    def test_translation_at_carry(self, xp):
+        n = 259
+        for dtype, base in [(np.int64, -2**60), (np.uint64, 2**63)]:
+            for gap in (2**32-1, 2**32):
+                x = np.full(n, base - 1, dtype=dtype)
+                x[-1] = base - 1 + gap
+                for order in (3, 4):
+                    assert_equal(stats.kstat(x, order), gap**order/n)
+        x = np.full(n, -2.**230)
+        x[-1] -= np.spacing(-x[-1])
+        assert_equal(stats.kstat(x, 3), -(2**178)**3/n)
+
+    @skip_xp_backends(np_only=True, reason="binary64 rounding against fractions")
+    def test_centered_reference(self, xp):
+        def reference(row):
+            _, _, k3, k4, _, v2 = _exact_kstat_ref(row)
+            return [float(k3), float(k4), float(v2)]
+
+        rng = np.random.default_rng(13726)
+        n = 259
+        x = np.column_stack((np.linspace(-2, 3, n), rng.normal(size=n),
+                             2.**40 + rng.random(n), np.zeros(n), rng.normal(size=n)))
+        x[-3:, -1] = [2.**-450, -2.**-100, 2.**-92]
+        x[-1, -1] = 1.
+        for data in (x, rng.integers(-2**30, 2**30, x.shape, dtype=np.int64),
+                     2**54 + np.arange(x.size, dtype=np.int64).reshape(x.shape)):
+            expected = np.array([reference(row) for row in data.T]).T
+            for a in (data, data[::-1], data.T.copy().T):
+                actual = [stats.kstat(a, 3, axis=0), stats.kstat(a, 4, axis=0),
+                          stats.kstatvar(a, 2, axis=0)]
+                assert_equal(actual, expected)
+
+    @skip_xp_backends(np_only=True, reason="few-level exact support shortcut")
+    def test_few_levels(self, xp):
+        base = np.tile([3., 0.], 129)
+        rows = [base.copy()]
+        for vals in ([2.], [2., 5.], [2., 5., 7.]):
+            r = base.copy()
+            r[-len(vals):] = vals
+            rows.append(r)
+        rows.append(np.array([-2.**200, -2.**-200, 0., 2.**200] * 40))
+        rows.append(np.array([0, 1, 2, 4] * 40, dtype=np.int64) + 2**60)
+        for x in rows:
+            ref = [float(v) for v in _exact_kstat_ref(x)]
+            for a in (x, x[::-1].copy()):
+                got = [stats.kstat(a, 1), stats.kstat(a, 2),
+                       stats.kstat(a, 3), stats.kstat(a, 4),
+                       stats.kstatvar(a, 1), stats.kstatvar(a, 2)]
+                assert_equal(got, ref)
+        bad = base.copy()
+        bad[-1] = np.nan
+        for j in (1, 2, 3, 4):
+            assert np.isnan(stats.kstat(bad, j))
+        assert np.isnan(stats.kstatvar(bad, 2))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rounding against fractions")
+    def test_monotone_and_zero_padded_fields(self, xp):
+        rng = np.random.default_rng(27046)
+        samples = [
+            np.linspace(0., 100., 513),
+            np.concatenate([np.zeros(200), rng.standard_normal(313)]),
+            np.ldexp(rng.standard_normal(513), rng.integers(-160, 161, 513)),
+            np.full(257, -0.),
+        ]
+        for x in samples:
+            q1, q2, _, _, _, _ = _exact_kstat_ref(x)
+            k1_ref, k2_ref = float(q1), float(q2)
+            for a in (x, x[::-1].copy()):
+                k1 = stats.kstat(a, 1)
+                assert_equal(k1, k1_ref)
+                assert not (k1 == 0. and np.signbit(k1))
+                assert_equal(stats.kstat(a, 2), k2_ref)
+        mat = np.linspace(0., 100., 2560).reshape(20, 128)
+        mat[0, 0] = -0.
+        mat[1, :] = -0.
+        for axis in (0, -1):
+            out = stats.kstat(mat, 1, axis=axis)
+            slices = mat if axis == -1 else mat.T
+            refs = np.array([float(_exact_kstat_ref(r)[0]) for r in slices])
+            assert_equal(out, refs)
+            assert not np.any(np.signbit(out[refs == 0.]))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rounding against fractions")
+    def test_sterbenz_shifted_offset_clusters(self, xp):
+        rng = np.random.default_rng(27046)
+        sym = np.concatenate([-np.arange(1, 257, dtype=float), [0.],
+                              np.arange(1, 257, dtype=float)])
+        clusters = [
+            1e6 + np.linspace(0., 100., 513),
+            -1e6 - np.linspace(0., 100., 513),
+            1e9 + 100.*rng.standard_normal(513),
+            -1e9 + 100.*rng.standard_normal(513),
+            1e6 + sym,
+        ]
+        for x in clusters:
+            _, k2, k3, k4, _, v2 = _exact_kstat_ref(x)
+            ref = [float(k2), float(k3), float(k4), float(v2)]
+            for a in (x, x[::-1].copy()):
+                got = [stats.kstat(a, 2), stats.kstat(a, 3),
+                       stats.kstat(a, 4), stats.kstatvar(a, 2)]
+                assert_equal(got, ref)
+        for bad in (np.nan, np.inf, -np.inf):
+            a = 1e6 + np.linspace(0., 100., 513)
+            a[257] = bad
+            with np.errstate(invalid='ignore'):
+                for order in (2, 3, 4):
+                    assert np.isnan(stats.kstat(a, order))
+                assert np.isnan(stats.kstatvar(a, 2))
+
+    @skip_xp_backends(np_only=True, reason="overlapping NumPy strides")
+    def test_windows_round_at_endpoints(self, xp):
+        # One minimum subnormal per period. The first rounded answer
+        # remains valid even across the former 4096-window boundary.
+        x = np.zeros(4140)
+        x[::8] = np.finfo(np.float64).smallest_subnormal
+        rows = np.lib.stride_tricks.sliding_window_view(x, 8)
+        assert_equal(stats.kstat(rows, 1, axis=1), np.zeros(len(rows)))
+        # Exact zero and overflow coexist in a single finite run.
+        x[:] = 0.
+        x[2] = x[4096] = np.finfo(np.float64).max
+        v = stats.kstat(rows, 2, axis=1)
+        want = np.zeros(len(rows))
+        want[:3] = want[4089:4097] = np.inf
+        assert_equal(v, want)
+        assert_equal(stats.kstat(rows[::-1, ::-1], 2, axis=1), want[::-1])
+
+    @skip_xp_backends(np_only=True, reason="native rolling variance")
+    def test_balanced_overlap(self, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        for n, seq in [
+                (5, [0, 4096, 8192, 20480, 36864, 34816, 46080, 60928,
+                     68864, 68480, 87360, 87361, 98, -1]),
+                (8, [0, 117649, 235298, 588245, 1058841, 1176490, 1647086,
+                     2352980, 2050454, 2485035, 3010168, 3349199, 3532991,
+                     4088628, 4088629, -3, 7]),
+                # Equal endpoints interrupt unequal balanced exchanges.
+                (5, [0, 1, 2, 3, 6, 6, 1, 6, 3, 2, -21, 4, 8])]:
+            for dtype in (np.float64, np.int64):
+                for sign in (1, -1):
+                    x = sign*np.asarray(seq, dtype=dtype)
+                    rows = windows(x, n)
+                    refs = [_exact_kstat_ref(row) for row in rows]
+                    for f, k, j in [(stats.kstat, 2, 1), (stats.kstatvar, 1, 4)]:
+                        want = np.array([float(row[j]) for row in refs])
+                        assert_equal(f(rows, k, axis=1), want)
+                        assert_equal(f(rows[::-1, ::-1], k, axis=1), want[::-1])
+
+        # Equal sums, exchanges and first two rounded variances. A change
+        # inside the overlap reaches the last bit only on departure.
+        for t in (0., 2.**-51):
+            x = np.array([0., 1., 2+t, 3-t, 6., 6., 4.])
+            rows = windows(x, 5)
+            last = np.nextafter(3.2, 0.) if t else 3.2
+            want = np.array([5.3, 5.3, last])
+            assert_equal(stats.kstat(rows, 2, axis=1).view('u8'), want.view('u8'))
+            assert_equal(stats.kstat(rows[::-1, ::-1], 2, axis=1).view('u8'),
+                         want[::-1].view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="disjoint overlaps")
+    def test_disjoint_overlaps(self, xp):
+        rng = np.random.default_rng(304)
+        for n in (5, 8, 31, 64, 128):
+            for step in {n//2, (n+1)//2, n-1}:
+                x = rng.standard_normal(n+5*step)
+                # Reusing an answer moves which suffix the next row shares.
+                x[n:n+step] = x[:step]
+                x[n+2*step] = 0.
+                x.flags.writeable = False
+                rows = np.lib.stride_tricks.sliding_window_view(x, n)[::step]
+                refs = [_exact_kstat_ref(row) for row in rows]
+                for f, k, j in [(stats.kstat, k, k-1) for k in range(1, 5)] + [
+                        (stats.kstatvar, 1, 4), (stats.kstatvar, 2, 5)]:
+                    want = np.array([float(row[j]) for row in refs])
+                    for s in (1, -1):
+                        got = f(rows[::s, ::s], k, axis=1)
+                        assert_equal(got.view('u8'), want[::s].view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 underflow")
+    def test_small_variance_extent(self, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        h = 2.**-538
+        a = np.array([.5, -.75, 0., .125, -.5, .75, -.25, .25])*h
+        x = np.r_[a, np.nan, -2*h, 2*h, -2*h, 2*h, -2*h, 2*h]
+        rows = windows(x, 5)
+        for f, k, j in [(stats.kstat, 2, 1), (stats.kstatvar, 1, 4)]:
+            want = np.array([float(_exact_kstat_ref(row)[j])
+                             if np.isfinite(row).all() else np.nan for row in rows])
+            got = f(rows, k, axis=1)
+            assert_equal(got, want)
+            assert_equal(got[:4].view('u8'), np.zeros(4, dtype='u8'))
+        edge = np.nextafter(h, np.inf)
+        assert_equal(stats.kstat(windows(np.array([-h, h, -edge]), 2), 2, axis=1),
+                     [0., np.finfo(float).smallest_subnormal])
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_irregular_four(self, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        x = np.array([0., 19683, 39366, 98415, 104976, 142155, 190998,
+                      193671, 246240, 278451, 287910, 348063, 363376, 363377])
+        # The first nine replacements balance through the three shared
+        # observations. The last does not. Moving an interior value also
+        # breaks the balance while keeping both endpoints fixed.
+        assert_equal(stats.kstat(windows(x, 4), 2, axis=1),
+                     [1807962282.]*10 + [15477775220/12])
+        x[5] += 1
+        for step in (1, 2, 3):
+            a = windows(x, 4)[::step]
+            refs = [_exact_kstat_ref(row) for row in a]
+            for f, k, col in [(stats.kstat, 2, 1), (stats.kstat, 3, 2),
+                              (stats.kstat, 4, 3), (stats.kstatvar, 1, 4),
+                              (stats.kstatvar, 2, 5)]:
+                want = np.array([float(row[col]) for row in refs])
+                for r in (a, a.copy(), a[:, ::-1]):
+                    assert_equal(f(r, k, axis=1).view('u8'), want.view('u8'))
+                assert_equal(f(a[::-1], k, axis=1), want[::-1])
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_window_shared_displacement(self, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        # Only the last displacement breaks the translation.
+        x = np.arange(10.)
+        x[-1] = 10.
+        assert_equal(stats.kstat(windows(x, 8), 2, axis=1), [6., 6., 57/8])
+        # The same word difference can mean another displacement
+        # after an exponent change. Also try descending and alternating
+        # runs, a single changed occurrence, and a change through zero.
+        for x in (np.arange(-9., 13.), np.arange(18., -2., -1.),
+                  np.arange(1., 4., .125), np.resize([1., 1.75], 20),
+                  np.array([1., 1.25, 1.5, 1.75, 2., 2.5, 3., 3.5, 4.])):
+            x[-1] = np.nextafter(x[-1], np.inf)
+            for n, step in ((4, 1), (5, 2), (8, 1)):
+                rows = windows(x, n)[::step]
+                refs = [_exact_kstat_ref(row) for row in rows]
+                for f, k, col in ((stats.kstat, 2, 1), (stats.kstatvar, 1, 4),
+                                  (stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                    want = np.array([float(r[col]) for r in refs])
+                    for a, ref in ((rows, want), (rows[::-1, ::-1], want[::-1])):
+                        assert_equal(f(a, k, axis=1).view('u8'), ref.view('u8'))
+
+        # The same certificate covers longer fourth-order windows. Its
+        # last contact must be recomputed, even after signed underflow.
+        for n in (5, 16, 128):
+            for scale in (1., 2.**-268, 2.**-300):
+                for alternating in (False, True):
+                    x = np.arange(n + 5, dtype=float)
+                    if alternating:
+                        x %= 2
+                    x *= scale
+                    x[-1] += 3*scale
+                    rows = windows(x, n)
+                    refs = [_exact_kstat_ref(row) for row in rows]
+                    for f, k, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                        want = np.array([float(r[col]) for r in refs])
+                        for a, ref in ((rows, want),
+                                       (rows[::-1, ::-1], want[::-1])):
+                            assert_equal(f(a, k, axis=1).view('u8'), ref.view('u8'))
+
+        # Adjacent exponent fields straddle the direct signed-zero gate.
+        # In the upper field, returning the lower field's -0 is wrong.
+        for exponent in (-271, -270):
+            a = np.ldexp(1.875, exponent)
+            rows = windows(np.resize([-a, a], 9), 4)
+            refs = [_exact_kstat_ref(row) for row in rows]
+            for f, k, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                want = np.array([float(r[col]) for r in refs])
+                assert_equal(f(rows, k, axis=1).view('u8'), want.view('u8'))
+
+        # A later displacement run need not start at a requested window.
+        # Keep every crossing row for all phases of the requested stride.
+        for n, step in ((5, 3), (16, 7), (128, 127)):
+            for phase in (0, 1, step-1):
+                x = np.r_[np.resize([1., 1.5, 1.25], n+phase),
+                          1.125+np.arange(3*n+5)*2.**-20,
+                          1.75-np.arange(2*n+7)*2.**-19]
+                rows = windows(x, n)[::step]
+                refs = [_exact_kstat_ref(row) for row in rows]
+                for f, k, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                    want = np.array([float(r[col]) for r in refs])
+                    for data, ref in ((rows, want),
+                                      (rows[::-1, ::-1], want[::-1])):
+                        assert_equal(f(data, k, axis=1).view('u8'), ref.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_long_window_shared_displacement(self, xp):
+        from fractions import Fraction
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        # Reuse belongs to the relation, including across the former fixed-
+        # accumulator boundary. A changed source word ends that reuse.
+        for n in (129, 257, 1025):
+            for scale in (1., 2.**-268, 2.**-300):
+                for alternating in (False, True):
+                    x = np.arange(n+4, dtype=float)
+                    if alternating:
+                        x %= 2
+                    x *= scale
+                    x[-1] += 3*scale
+                    rows = windows(x, n)
+                    refs = [_exact_kstat_ref(row) for row in rows]
+                    for f, order, col in ((stats.kstat, 4, 3),
+                                          (stats.kstatvar, 2, 5)):
+                        want = np.array([float(r[col]) for r in refs])
+                        for data, ref in ((rows, want),
+                                          (rows[::-1, ::-1], want[::-1])):
+                            assert_equal(f(data, order, axis=1).view('u8'),
+                                         ref.view('u8'))
+
+        # Its coefficient exceeds a machine word. The exact relation must
+        # not inherit the short accumulator's coefficient bounds.
+        n = 65537
+        gap = Fraction(1, 2**20)
+        rows = windows(1.+np.arange(n+2)*float(gap), n)
+        refs = (-n*n*(n+1)**2*gap**4/120,
+                n*(n+1)*(2*n+3)*gap**4/360)
+        for (f, order), ref in zip(((stats.kstat, 4), (stats.kstatvar, 2)), refs):
+            want = np.full(len(rows), float(ref))
+            assert_equal(f(rows, order, axis=1).view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_long_window_displacement_contact(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        # The attained endpoint is generally between requested row ends.
+        # Retain the same relation through multiple irregular departures,
+        # including after every member of the original run has left.
+        rng = np.random.default_rng(7163)
+        for n, step in ((129, 1), (130, 3), (257, 17)):
+            for relation in (0, 1, 2):
+                length = n+2*step+1
+                prefix = np.arange(length, dtype=float)
+                if relation == 0:
+                    prefix[:] = 1.
+                elif relation == 1:
+                    prefix = 2.-prefix*2.**-14
+                else:
+                    prefix = np.resize([-1.25, .375], length)
+                tail = rng.integers(-47, 48, size=2*n+step)*2.**-11
+                tail[1:4] = [-0., 0., np.finfo(float).smallest_subnormal]
+                for scale in (1., 2.**-277):
+                    x = np.r_[prefix*scale, tail*scale]
+                    rows = windows(x, n)[::step]
+                    crossing = (length-n)//step+1
+                    choices = sorted(set((0, crossing-1, crossing,
+                                          crossing+1, length//step+1,
+                                          len(rows)-1)))
+                    refs = [_exact_kstat_ref(rows[j]) for j in choices]
+                    for f, order, col in ((stats.kstat, 4, 3),
+                                          (stats.kstatvar, 2, 5)):
+                        want = np.array([float(r[col]) for r in refs])
+                        actual = f(rows, order, axis=1)
+                        assert_equal(actual[choices].view('u8'), want.view('u8'))
+                        backward = f(rows[::-1, ::-1], order, axis=1)
+                        assert_equal(backward[::-1].view('u8'), actual.view('u8'))
+                        # Batching must preserve answers, even though its
+                        # second call no longer has the preceding certificate.
+                        split = crossing+1
+                        separate = np.r_[f(rows[:split], order, axis=1),
+                                         f(rows[split:], order, axis=1)]
+                        assert_equal(separate.view('u8'), actual.view('u8'))
+
+        # Equal rounded zeros do not determine the next contact. Keep the
+        # translated interiors distinct when the SAME new values arrive.
+        n = 129
+        prefix = (1.+np.arange(n+3)*2.**-14)*2.**-275
+        suffix = np.r_[2.**-260, -2.**-259, np.zeros(n+3)]
+        scenes = [windows(np.r_[prefix+shift, suffix], n)
+                  for shift in (0., 2.**-275)]
+        choices = [0, 3, 4, 5, n+4, len(scenes[0])-1]
+        for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            answers = [f(rows, order, axis=1) for rows in scenes]
+            assert_equal(answers[0][:4].view('u8'), answers[1][:4].view('u8'))
+            assert np.any(answers[0][4:6].view('u8') != answers[1][4:6].view('u8'))
+            for rows, actual in zip(scenes, answers):
+                want = np.array([float(_exact_kstat_ref(rows[j])[col]) for j in choices])
+                assert_equal(actual[choices].view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_long_window_shared_incidence(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        rng = np.random.default_rng(2917)
+        for n, step in ((129, 1), (130, 3), (257, 79), (1025, 7)):
+            # No progression or alternation supplies these overlapping rows.
+            # Follow the same source through a finer bit, its departure,
+            # zero replacements, and a later nonzero observation.
+            x = rng.integers(-127, 128, size=3*n+2*step)*2.**-11
+            x[n+step] = np.finfo(float).smallest_subnormal
+            x[2*n+step:2*n+step+2] = [-0., 0.]
+            rows = windows(x, n)[::step]
+            choices = sorted({0, 1, n//step, n//step+1, len(rows)-2, len(rows)-1})
+            refs = [_exact_kstat_ref(rows[j]) for j in choices]
+            for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                answer = f(rows, order, axis=1)
+                want = np.array([float(r[col]) for r in refs])
+                assert_equal(answer[choices].view('u8'), want.view('u8'))
+                assert_equal(f(rows[::-1, ::-1], order, axis=1)[::-1].view('u8'),
+                             answer.view('u8'))
+                cut = len(rows)//2
+                separately = np.r_[f(rows[:cut], order, axis=1),
+                                    f(rows[cut:], order, axis=1)]
+                assert_equal(separately.view('u8'), answer.view('u8'))
+
+        # Equal output and equal complete moment values do not identify
+        # the next outgoing occurrence. Keep the original incidence.
+        n = 129
+        x = rng.permutation(np.arange(n+2, dtype=float))
+        y = x.copy()
+        y[[0, 1]] = y[[1, 0]]
+        for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            a, b = [f(windows(z, n), order, axis=1) for z in (x, y)]
+            assert_equal(a[0].view('u8'), b[0].view('u8'))
+            assert a[1].view('u8') != b[1].view('u8')
+            for z, actual in ((x, a), (y, b)):
+                want = np.array([float(_exact_kstat_ref(row)[col])
+                                 for row in windows(z, n)])
+                assert_equal(actual.view('u8'), want.view('u8'))
+
+        # The exact translated reducer has already chosen its reference.
+        # Retain that very reference, including negative-field orientation,
+        # when its rounded zero is followed by a larger common arrival.
+        n = 1025
+        for sign in (-1., 1.):
+            x = sign*(1.+rng.integers(0, 2**20, n+7)*2.**-52)*2.**-260
+            x[-3:] = [2.**-250, -2.**-249, 0.]
+            rows = windows(x, n)
+            actual = stats.kstatvar(rows, 2, axis=1)
+            want = np.array([float(_exact_kstat_ref(row)[5]) for row in rows])
+            assert_equal(actual.view('u8'), want.view('u8'))
+
+        n = 129
+
+        # A repeated irregular window has an already available answer,
+        # including its zero sign. Changed addresses still determine the
+        # later contact; copying the old answer cannot replace that state.
+        period = rng.integers(-7, 8, n).astype(float)
+        period[5:7] = [0., -0.]
+        for scale in (1., 2.**-277):
+            x = np.r_[period, period, period[:3]]*scale
+            x[-2:] = [2.**-260, -2.**-259] if scale != 1 else [19., -23.]
+            rows = windows(x, n)
+            for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                actual = f(rows, order, axis=1)
+                assert_equal(actual[:n+2].view('u8'),
+                             np.full(n+2, actual[0]).view('u8'))
+                for j in (0, n+1, n+2, n+3):
+                    want = np.float64(float(_exact_kstat_ref(rows[j])[col]))
+                    assert_equal(actual[j].view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
+    @pytest.mark.parametrize('inner', (62, 100))
+    def test_long_window_irregular_interior_and_next_contact(self, xp, inner):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        n, step, transitions = 129, 128, 7
+        rng = np.random.default_rng(6115)
+        source = np.empty(n + transitions*step)
+        source[:n] = 1. + rng.permutation(n)*2.**-20
+        source[0] = 0.
+        for j in range(transitions):
+            incoming = source[j*step:j*step+step].copy()
+            incoming[[inner, inner+1, inner+2, inner+3]] = incoming[
+                [inner+1, inner, inner+3, inner+2]]
+            incoming.view('u8')[incoming == 0.] ^= np.uint64(1 << 63)
+            source[n+j*step:n+(j+1)*step] = incoming
+        source[-1] += 0.125
+        words = source.view('u8').copy()
+        rows = windows(source, n)[::step]
+        for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            want = np.array([float(_exact_kstat_ref(row)[col]) for row in rows])
+            assert np.all(want[:-1] == want[0]) and want[-1] != want[-2]
+            for view, expected in ((rows, want), (rows[::-1, ::-1], want[::-1])):
+                actual = fn(view, order, axis=1)
+                assert_equal(actual.view('u8'), expected.view('u8'))
+        assert_equal(source.view('u8'), words)
+
+        # The same opening contributions leave distinct incidence. The same
+        # arrival then contacts a different departure in the two scenes.
+        tail = 3. + np.arange(n-2)*2.**-10
+        scenes = (np.r_[0., 2., tail, 1.], np.r_[2., -0., tail, 1.])
+        assert scenes[0].view('u8')[0] != scenes[1].view('u8')[1]
+        for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            results = []
+            for scene in scenes:
+                row = windows(scene, n)
+                want = np.array([float(_exact_kstat_ref(x)[col]) for x in row])
+                got = fn(row, order, axis=1)
+                assert_equal(got.view('u8'), want.view('u8'))
+                results.append(got)
+            assert results[0][0].view('u8') == results[1][0].view('u8')
+            assert results[0][1].view('u8') != results[1][1].view('u8')
+
+    @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
+    def test_long_window_zero_encodings_and_next_contact(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        n, step, transitions = 129, 128, 31
+        rng = np.random.default_rng(1653)
+        source = np.empty(n + transitions*step)
+        source[:n] = 1.+rng.permutation(n)*2.**-20
+        source[0] = 0.
+        for j in range(transitions):
+            incoming = source[j*step:j*step+step][::-1].copy()
+            incoming.view('u8')[incoming == 0.] ^= np.uint64(1 << 63)
+            source[n+j*step:n+(j+1)*step] = incoming
+        source[-1] += 0.125
+        words_before = source.view('u8').copy()
+        rows = windows(source, n)[::step]
+        assert np.any(np.signbit(rows[1][rows[1] == 0.]))
+        for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            want = np.array([float(_exact_kstat_ref(row)[col]) for row in rows])
+            assert np.all(want[:-1] == want[0])
+            assert want[-1] != want[-2]
+            for row_view, expected in ((rows, want), (rows[::-1, ::-1], want[::-1])):
+                actual = fn(row_view, order, axis=1)
+                assert_equal(actual.view('u8'), expected.view('u8'))
+        assert_equal(source.view('u8'), words_before)
+
+        # The common exact answer can itself underflow with a sign. Changing
+        # source zero encodings must not overwrite that rounded output, and a
+        # later nonzero arrival must still use the new source address.
+        source[:n] = rng.permutation(np.arange(-64, 65))*2.**-280
+        zero = np.flatnonzero(source[:n] == 0.)[0]
+        source[0], source[zero] = source[zero], source[0]
+        for j in range(transitions):
+            incoming = source[j*step:j*step+step][::-1].copy()
+            incoming.view('u8')[incoming == 0.] ^= np.uint64(1 << 63)
+            source[n+j*step:n+(j+1)*step] = incoming
+        source[-1] = 1.
+        words_before = source.view('u8').copy()
+        rows = windows(source, n)[::step]
+        for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            want = np.array([float(_exact_kstat_ref(row)[col]) for row in rows])
+            if order == 4:
+                assert want[0] == 0. and np.signbit(want[0])
+            assert want[-1] != want[-2]
+            for row_view, expected in ((rows, want), (rows[::-1, ::-1], want[::-1])):
+                actual = fn(row_view, order, axis=1)
+                assert_equal(actual.view('u8'), expected.view('u8'))
+        assert_equal(source.view('u8'), words_before)
+
+        # A nonfinite occurrence is not a zero representative and affects
+        # exactly the requested memberships containing it.
+        for nonfinite in (np.nan, np.inf, -np.inf):
+            altered = source.copy()
+            altered[n+9*step+17] = nonfinite
+            rows = windows(altered, n)[::step]
+            affected = np.any(~np.isfinite(rows), axis=1)
+            for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                with warnings.catch_warnings(), np.errstate(all='ignore'):
+                    warnings.simplefilter('ignore', RuntimeWarning)
+                    actual = fn(rows, order, axis=1)
+                assert_equal(np.isnan(actual), affected)
+                indices = np.flatnonzero(~affected)
+                want = np.array([float(_exact_kstat_ref(rows[i])[col]) for i in indices])
+                assert_equal(actual[indices].view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_long_window_retained_reference_certificate(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        rng = np.random.default_rng(83176)
+        for n, step in ((129, 1), (257, 3), (1025, 7)):
+            for sign, scale in ((1., 1.), (-1., 1.), (1., 2.**-260)):
+                x = sign*(1.+rng.integers(0, 2**20, n+32*step)*2.**-52)*scale
+                opening = n+3*step
+                x[:opening] = sign*(1.+np.arange(opening)*2.**-52)*scale
+                # The actual endpoint is the retained reference. A later
+                # arrival extends the lattice; signed zeros
+                # and an opposite-sign arrival must keep that same state.
+                x[-4*step] = np.finfo(float).smallest_subnormal
+                x[-3*step:-3*step+2] = [-0., 0.]
+                x[-step] = -sign*2.**-249 if scale != 1 else -3.
+                rows = windows(x, n)[::step]
+                choices = [0, 3, 4, 5, 28, 29, 30, 31, 32]
+                refs = [_exact_kstat_ref(rows[j]) for j in choices]
+                for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                    actual = f(rows, order, axis=1)
+                    want = np.array([float(ref[col]) for ref in refs])
+                    if scale != 1:
+                        assert actual[0] == 0
+                        assert np.signbit(actual[0]) == (order == 4)
+                    # Fraction's zero has no sign. Nonzero results are
+                    # independently checked; zero signs must survive both
+                    # re-entry and reversal of these same memberships.
+                    assert_equal(actual[choices], want)
+                    split = np.r_[f(rows[:5], order, axis=1),
+                                  f(rows[5:], order, axis=1)]
+                    assert_equal(split.view('u8'), actual.view('u8'))
+                    assert_equal(f(rows[::-1, ::-1], order, axis=1)[::-1].view('u8'),
+                                 actual.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_long_window_fine_contact_keeps_original_lattice(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        rng = np.random.default_rng(3678)
+        for n, step in ((129, 1), (257, 3)):
+            for sign in (1., -1.):
+                for exponent in (-260, 0, 100):
+                    for tiny_sign in (1., -1.):
+                        length = n+12*step
+                        x = sign*np.ldexp(
+                            1.+rng.integers(0, 2**18, length)*2.**-52, exponent)
+                        x[:n+2*step] = sign*np.ldexp(
+                            1.+np.arange(n+2*step)*2.**-52, exponent)
+                        x[n+3*step] = tiny_sign*np.finfo(float).smallest_subnormal
+                        x[n+7*step] = -0.
+                        rows = windows(x, n)[::step]
+                        for data in (rows, rows[::-1, ::-1]):
+                            choices = (0, 3, 4, 7, 12)
+                            refs = [_exact_kstat_ref(data[j]) for j in choices]
+                            with np.errstate(all='ignore'):
+                                for fn, order, col in ((stats.kstat, 4, 3),
+                                                       (stats.kstatvar, 2, 5)):
+                                    got = fn(data, order, axis=1)[list(choices)]
+                                    want = np.array([float(r[col]) for r in refs])
+                                    assert_equal(got.view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_window_residual_departure_reentry(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        n = 129
+        rng = np.random.default_rng(40317)
+        for sign in (1., -1.):
+            x = sign*(1.+rng.integers(0, 2**18, 3*n+8)*2.**-52)
+            x[:n+3] = sign*(1.+np.arange(n+3)*2.**-52)
+            x[n+4] = np.nextafter(0., 1.)
+            x[2*n+6] = -np.nextafter(0., 1.)
+            x[2*n+7:2*n+9] = [0., -0.]
+            rows = windows(x, n)
+            # Arrive, persist, depart, next contact, re-enter, and depart.
+            choices = sorted({3, 4, 5, n+4, n+5, n+6,
+                              n+7, 2*n+6, 2*n+7, len(rows)-1})
+            refs = [_exact_kstat_ref(rows[j]) for j in choices]
+            for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                actual = f(rows, order, axis=1)
+                want = np.array([float(ref[col]) for ref in refs])
+                assert_equal(actual[choices].view('u8'), want.view('u8'))
+                for cut in (5, n+5, n+7):
+                    split = np.r_[f(rows[:cut], order, axis=1),
+                                  f(rows[cut:], order, axis=1)]
+                    assert_equal(split.view('u8'), actual.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
+    def test_long_boundary_multiset_return_and_change(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        rng = np.random.default_rng(89234)
+        cases = ((129, 5, 1., 1.), (129, 5, -1., 2.**-260),
+                 (129, 17, 1., 1.), (257, 3, -1., 1.),
+                 (1025, 5, 1., 1.), (16385, 13, -1., 1.))
+        for n, step, sign, scale in cases:
+            x = np.empty(n+12*step)
+            x[:n] = sign*(1.+rng.integers(0, 256, n)*2.**-30)*scale
+            # Every departing block is returned in reverse order. Repeats
+            # are intentional and are occurrences, not just distinct values.
+            for j in range(12):
+                x[n+j*step:n+(j+1)*step] = x[j*step:(j+1)*step][::-1]
+            x[-1] += sign*scale*2.**-10
+            rows = windows(x, n)[::step]
+            first, last = _exact_kstat_ref(rows[0]), _exact_kstat_ref(rows[-1])
+            for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                with np.errstate(all='ignore'):
+                    got = fn(rows, order, axis=1)
+                    reverse = fn(rows[::-1, ::-1], order, axis=1)[::-1]
+                    split = np.r_[fn(rows[:5], order, axis=1),
+                                  fn(rows[5:], order, axis=1)]
+                assert_equal(got.view('u8'), reverse.view('u8'))
+                assert_equal(got.view('u8'), split.view('u8'))
+                want_first, want_last = np.float64(float(first[col])), np.float64(float(last[col]))
+                assert_equal(got[:-1].view('u8'), np.full(len(got)-1, want_first).view('u8'))
+                assert_equal(got[-1].view('u8'), want_last.view('u8'))
+                if scale == 1.:
+                    assert got[-1] != got[0]
+
+    @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
+    def test_long_boundary_edge_returns_near_disjoint(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        rng = np.random.default_rng(40572)
+        for n, step in ((129, 64), (129, 65), (129, 128), (257, 256)):
+            x = np.empty(n+7*step)
+            x[:n] = 1.+rng.integers(0, 2**20, n)*2.**-30
+            # Each new boundary is the same occurrences in reverse; the
+            # last contact changes one occurrence after several returns.
+            for j in range(7):
+                x[n+j*step:n+(j+1)*step] = x[j*step:(j+1)*step][::-1]
+            x[-1] += 2.**-10
+            rows = windows(x, n)[::step]
+            refs = [_exact_kstat_ref(row) for row in rows]
+            for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                actual = fn(rows, order, axis=1)
+                want = np.array([float(ref[col]) for ref in refs])
+                assert_equal(actual.view('u8'), want.view('u8'))
+                assert_equal(actual[:-1].view('u8'),
+                             np.full(len(actual)-1, want[0]).view('u8'))
+                assert actual[-1] != actual[0]
+                assert_equal(fn(rows[::-1, ::-1], order, axis=1)[::-1].view('u8'),
+                             actual.view('u8'))
+                split = np.r_[fn(rows[:3], order, axis=1), fn(rows[3:], order, axis=1)]
+                assert_equal(split.view('u8'), actual.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
+    def test_long_boundary_equal_powers_different_occurrences(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        left = [i for i in range(32) if i.bit_count() % 2 == 0]
+        right = [i for i in range(32) if i.bit_count() % 2 == 1]
+        assert set(left) != set(right)
+        for degree in range(5):
+            assert sum(i**degree for i in left) == sum(i**degree for i in right)
+        n, step = 129, 16
+        x = np.empty(n+2*step)
+        x[:n] = 1.+np.arange(n)*2.**-20
+        x[:step] = 1.+np.array(left)*2.**-20
+        x[n:n+step] = 1.+np.array(right)*2.**-20
+        x[n+step:] = x[step:2*step]
+        x[-1] += 2.**-10
+        rows = windows(x, n)[::step]
+        refs = [_exact_kstat_ref(row) for row in rows]
+        for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            got = fn(rows, order, axis=1)
+            want = np.array([float(ref[col]) for ref in refs])
+            assert_equal(got.view('u8'), want.view('u8'))
+            assert_equal(got[0].view('u8'), got[1].view('u8'))
+            assert got[1] != got[2]
+            assert_equal(fn(rows[::-1, ::-1], order, axis=1)[::-1].view('u8'),
+                         got.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
+    def test_long_boundary_returns_reopen_and_reenter(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        rng = np.random.default_rng(123947)
+        for n, step in ((129, 5), (1025, 5)):
+            x = np.empty(n+24*step)
+            x[:n] = 1.+rng.integers(0, 2**18, n)*2.**-30
+            x[3:5] = [0., -0.]
+            for j in range(24):
+                incoming = (x[j*step:(j+1)*step][::-1] if j % 2 == 0 else
+                            1.+rng.integers(0, 2**18, step)*2.**-30)
+                x[n+j*step:n+(j+1)*step] = incoming
+            rows = windows(x, n)[::step]
+            choices = (0, 1, 2, 3, 7, 8, 12, 23, 24)
+            refs = [_exact_kstat_ref(rows[j]) for j in choices]
+            for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                got = fn(rows, order, axis=1)
+                want = np.array([float(ref[col]) for ref in refs])
+                assert_equal(got[list(choices)].view('u8'), want.view('u8'))
+                assert_equal(fn(rows[::-1, ::-1], order, axis=1)[::-1].view('u8'),
+                             got.view('u8'))
+                split = np.r_[fn(rows[:9], order, axis=1), fn(rows[9:], order, axis=1)]
+                assert_equal(split.view('u8'), got.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 overlapping source")
+    def test_long_boundary_support_and_sum_are_not_returns(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        n = 129
+        cases = ((3, [1., 1., 1.+2.**-10], [1., 1.+2.**-10, 1.+2.**-10]),
+                 (2, [1., 1.+2.**-10], [1.+2.**-11, 1.+2.**-11]))
+        for step, old, new in cases:
+            x = np.empty(n+2*step)
+            x[:n] = 1.+np.arange(n)*2.**-20
+            x[:step] = old
+            x[n:n+step] = new
+            x[n+step:] = x[step:2*step]
+            x[-1] += 2.**-10
+            rows = windows(x, n)[::step]
+            refs = [_exact_kstat_ref(row) for row in rows]
+            for fn, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                got = fn(rows, order, axis=1)
+                want = np.array([float(ref[col]) for ref in refs])
+                assert_equal(got.view('u8'), want.view('u8'))
+                assert got[0] != got[1]
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_window_one_bit_scene(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        rng = np.random.default_rng(6203)
+        for n, step in ((129, 1), (257, 3), (1025, 7), (4097, 13)):
+            bits = rng.integers(0, 2, n+5*step+5)
+            for sign, scale in ((1., 1.), (-1., 1.), (1., 2.**-277)):
+                source = sign*(1.+bits*.25)*scale
+                for crossing in (False, True):
+                    if crossing:
+                        source[n+2*step] = np.finfo(float).smallest_subnormal
+                    rows = windows(source, n)[::step]
+                    choices = sorted({0, 1, 2, 3, len(rows)-1})
+                    refs = [_exact_kstat_ref(rows[j]) for j in choices]
+                    for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                        actual = f(rows, order, axis=1)
+                        want = np.array([float(r[col]) for r in refs])
+                        assert_equal(actual[choices].view('u8'), want.view('u8'))
+                        assert_equal(f(rows[::-1, ::-1], order, axis=1)[::-1].view('u8'),
+                                     actual.view('u8'))
+
+        # Complementary populations have the same even-order answers.
+        # Keep the unfurled population for the SAME outgoing/incoming words.
+        n = 129
+        scenes = [windows(np.r_[np.ones(n-c), np.full(c+1, 1.25)], n)
+                  for c in (30, n-30)]
+        for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            answers = [f(rows, order, axis=1) for rows in scenes]
+            assert_equal(answers[0][0].view('u8'), answers[1][0].view('u8'))
+            assert answers[0][1].view('u8') != answers[1][1].view('u8')
+            for rows, actual in zip(scenes, answers):
+                want = np.array([float(_exact_kstat_ref(row)[col]) for row in rows])
+                assert_equal(actual.view('u8'), want.view('u8'))
+
+        zeros = np.resize([0., -0.], 650)
+        for f, order in ((stats.kstat, 4), (stats.kstatvar, 2)):
+            actual = f(windows(zeros, 129), order, axis=1)
+            assert_equal(actual.view('u8'), np.zeros(len(actual), dtype=np.uint64))
+
+        # A short progression contributes more than its first difference
+        # to the following source scan. Those skipped fraction bits still
+        # belong to every window containing the attained participants.
+        source = np.resize([1., 1.25], 137)
+        source[:4] = [1., 1.25, 1.5, 1.75]
+        for sign in (1., -1.):
+            rows = windows(sign*source, 129)
+            refs = [_exact_kstat_ref(row) for row in rows]
+            for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                want = np.array([float(r[col]) for r in refs])
+                assert_equal(f(rows, order, axis=1).view('u8'), want.view('u8'))
+
+        # A one-bit prefix shorter than the requested membership cannot
+        # supply a certificate for its unobserved remainder.
+        source = np.r_[1., 1.25, np.finfo(float).smallest_subnormal,
+                       np.resize([-2., .5, 3.], 132)]
+        rows = windows(source, 129)
+        refs = [_exact_kstat_ref(row) for row in rows]
+        for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+            want = np.array([float(r[col]) for r in refs])
+            assert_equal(f(rows, order, axis=1).view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_long_window_level_exit(self, xp):
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        # The first incoming participant is admitted, the second is a
+        # third level. The return belongs to the last COMPLETE window.
+        n = 129
+        source = np.resize([1., 1.25, 1.25, 1.], n+30)
+        source[n+6:n+9] = [1.25, 2.5, 1.]
+        for scale in (1., 2.**-277):
+            rows = windows(source*scale, n)[::3]
+            refs = [_exact_kstat_ref(row) for row in rows]
+            for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                want = np.array([float(r[col]) for r in refs])
+                for data, expected in ((rows, want),
+                                       (rows[::-1, ::-1], want[::-1])):
+                    assert_equal(f(data, order, axis=1).view('u8'),
+                                 expected.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="window result storage")
+    def test_level_cache_lifetime(self, xp):
+        from unittest.mock import patch
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        n = 257
+        for dtype in (np.bool_, np.int64, np.float64):
+            source = np.resize(np.array([0, 1], dtype=dtype), n+31)
+            rows = windows(source, n)
+            want = float(_exact_kstat_ref(rows[0])[5])
+            allocations = []
+            original_empty = np.empty
+
+            def empty(*args, **kwargs):
+                result = original_empty(*args, **kwargs)
+                allocations.append(result.nbytes)
+                return result
+
+            with patch.object(np, 'empty', empty):
+                result = stats.kstatvar(rows, 2, axis=1)
+            assert_equal(result, np.full(len(rows), want))
+            assert allocations == [result.nbytes]
+
+        # A repeated population precedes changed and revisited populations,
+        # followed by a third level. All still refer to the actual source.
+        source = np.resize([0., 1.], 171)
+        source[138:142] = 1.
+        source[146:150] = 0.
+        source[158] = 2.5
+        opening = np.zeros(267)
+        opening[129:131] = 1.
+        opening[261] = 2.5
+        for sequence in (source, opening):
+            for scale in (1., 2.**-277):
+                all_rows = windows(sequence*scale, 129)
+                for rows in (all_rows, all_rows[::3], all_rows[::-1, ::-1]):
+                    refs = [_exact_kstat_ref(row) for row in rows]
+                    for f, order, col in ((stats.kstat, 1, 0), (stats.kstat, 2, 1),
+                                          (stats.kstat, 3, 2), (stats.kstat, 4, 3),
+                                          (stats.kstatvar, 1, 4), (stats.kstatvar, 2, 5)):
+                        want = np.array([float(ref[col]) for ref in refs])
+                        assert_equal(f(rows, order, axis=1).view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="signed bin transfer")
+    def test_signed_bin_transfer(self, xp):
+        values = [1., -1., 2.**-100, -2.**-100, 2.**-500,
+                  -2.**-700, np.finfo(float).smallest_subnormal]
+        source = np.resize(values, 131)
+        for row in (source, -source, source[::-1], np.repeat(source, 2)[::2]):
+            refs = _exact_kstat_ref(row)
+            for f, order, col in ((stats.kstat, 1, 0), (stats.kstat, 2, 1),
+                                  (stats.kstat, 3, 2), (stats.kstat, 4, 3),
+                                  (stats.kstatvar, 1, 4), (stats.kstatvar, 2, 5)):
+                expected = np.float64(float(refs[col]))
+                assert_equal(f(row, order).view('u8'), expected.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_window_hidden_coefficient_next_contact(self, xp):
+        from fractions import Fraction
+        from numpy.lib.stride_tricks import sliding_window_view as windows
+
+        # Each signed multiplicity changes exactly one of the first four
+        # power sums. A common large participant hides that distinction in
+        # the current float. Its common departure makes it observable.
+        weights = ((1, -8, 0, 8, -1), (-1, 16, -30, 16, -1),
+                   (-1, 2, 0, -2, 1), (1, -4, 6, -4, 1))
+        for omitted, weight in enumerate(weights, 1):
+            scenes = []
+            for sign in (1, -1):
+                core = np.repeat(np.arange(-2, 3),
+                                 np.maximum(sign*np.array(weight), 0))*2.**-240
+                source = np.r_[1., core, np.zeros(128-len(core)), 2.**-240]
+                scenes.append(windows(source, 129))
+            moments = [[sum(Fraction(float(x))**j for x in rows[0])
+                        for j in range(1, 5)] for rows in scenes]
+            assert [a == b for a, b in zip(*moments)] == [
+                j != omitted for j in range(1, 5)]
+            for f, order, col in ((stats.kstat, 4, 3), (stats.kstatvar, 2, 5)):
+                answers = [f(rows, order, axis=1) for rows in scenes]
+                assert_equal(answers[0][0].view('u8'), answers[1][0].view('u8'))
+                assert answers[0][1].view('u8') != answers[1][1].view('u8')
+                for rows, actual in zip(scenes, answers):
+                    want = np.array([float(_exact_kstat_ref(row)[col]) for row in rows])
+                    assert_equal(actual.view('u8'), want.view('u8'))
+
+        # At n=363, 77 ones and 286 zeros give exactly zero k4.
+        # The finer participants make its exact sign observable as -0;
+        # an interval that could not certify the result is not +0 evidence.
+        n = 363
+        source = np.r_[np.ones(77), np.zeros(n-77), 0.]
+        for epsilon in (np.finfo(float).smallest_subnormal, 2.**-100):
+            source[n-4:n] = np.arange(1, 5)*epsilon
+            rows = windows(source, n)
+            want = np.array([float(_exact_kstat_ref(row)[3]) for row in rows])
+            assert np.signbit(want[0])
+            if epsilon < 2.**-100:
+                assert_equal(want[0].view('u8'), np.float64(-0.).view('u8'))
+            else:
+                assert want[0] != 0
+            assert want[1] != 0
+            assert_equal(stats.kstat(rows, 4, axis=1).view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="binary64 rolling state")
+    def test_window_boundary_changes(self, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        t = np.finfo(float).smallest_subnormal
+        # Every outgoing pair is the reverse of its replacement. All
+        # sums are 3*t, until the last replacement breaks the tie.
+        x = np.resize(np.array([0., t, t, 0.]), 6 + 2*4132)
+        x[-1] += t
+        for sign in (-1, 1):
+            rows = windows(sign*x, 6)[::2]
+            want = np.full(4133, sign*0.)
+            want[-1] = sign*t
+            for a, ref in ((rows, want), (rows[::-1, ::-1], want[::-1])):
+                assert_equal(stats.kstat(a, 1, axis=1).view('u8'), ref.view('u8'))
+        # Equal sums do not establish equal second moments.
+        rows = windows(np.array([0., 2., 0., 0., 0., 0., 1., 1.]), 6)[::2]
+        assert_equal(stats.kstat(rows, 1, axis=1), [1/3, 1/3])
+        assert_equal(stats.kstat(rows, 2, axis=1), [2/3, 4/15])
+        # Translation changes both raw sums while preserving the numerator.
+        ramp = windows(np.arange(4140.), 8)
+        for a in (ramp, ramp[::-1, ::-1]):
+            assert_equal(stats.kstat(a, 2, axis=1), np.full(len(a), 6.))
+            assert_equal(stats.kstatvar(a, 1, axis=1), np.full(len(a), .75))
+        # Identical variance and replacements, different next variances.
+        for middle, last in ((1., .5), (-1., 4.5)):
+            rows = windows(np.array([0., middle, 2.]), 2)
+            assert_equal(stats.kstat(rows, 2, axis=1), [.5, last])
+        # A common interior need not be symmetric about the endpoints.
+        rows = windows(np.array([0., 0., 1., 5., 4., 2.]), 4)
+        assert_equal(stats.kstat(rows, 2, axis=1), [17/3, 17/3, 10/3])
+        # Reflection preserves variance and reverses the third statistic.
+        rows = windows(np.array([0., 1., 3., 2., 0.]), 3)[::2]
+        for a in (rows, rows.copy(), rows[::-1, ::-1]):
+            assert_equal(stats.kstat(a, 2, axis=1), [7/3, 7/3])
+            assert_equal(stats.kstatvar(a, 1, axis=1), [7/9, 7/9])
+            sign = -1 if a.strides[0] < 0 else 1
+            assert_equal(stats.kstat(a, 3, axis=1), sign*np.array([10/3, -10/3]))
+        # Equal exponents alone miss a sign change or zero. A single
+        # exponent field with negative sign reverses the word difference.
+        for values in ((-1., -1.25, -1.5, -1.75, -1.),
+                       (1., 1.25, -1., 1.75, -0.), (1., 1., 1., 1., 2.)):
+            a = windows(np.array(values), 4)
+            assert_equal(stats.kstat(a, 1, axis=1), np.sum(a, axis=1)/4)
+            d = 4*np.sum(a*a, axis=1) - np.sum(a, axis=1)**2
+            assert_equal(stats.kstat(a, 2, axis=1), d/12)
+        for sign in (-1., 1.):
+            a = windows(sign*np.array([1., 1.125, 1.5, 1.25, 1.875, 1.75]), 4)
+            for f, j in [(stats.kstat, 3), (stats.kstat, 4), (stats.kstatvar, 2)]:
+                assert_equal(f(a, j, axis=1), f(a.copy(), j, axis=1))
+        rows = windows(np.array([0., 2., 1., 0., 0., 0., 2., 0., 1., 1.]), 6)[::2]
+        assert_equal(stats.kstat(rows, 2, axis=1), [.7, .7, 2/3])
+        # Crossing an excluded exponent or NaN must reset the reference.
+        rows = windows(np.array([t, t, np.nan, 1., 2., 1., t, t]), 2)
+        assert_equal(stats.kstat(rows, 1, axis=1), [t, np.nan, np.nan, 1.5, 1.5, .5, t])
+        assert_equal(stats.kstat(rows, 1, axis=1, nan_policy='omit'),
+                     [t, t, 1., 1.5, 1.5, .5, t])
+        with pytest.raises(ValueError, match='nan'):
+            stats.kstat(rows, 1, axis=1, nan_policy='raise')
+
+        # The first NaN rules out precisely the starts that contain it.
+        x = np.arange(17., dtype=np.float64)
+        x[5] = np.nan
+        rows = windows(x, 6)[::2]
+        assert_equal(stats.kstat(rows, 1, axis=1), [np.nan]*3 + [8.5, 10.5, 12.5])
+        x[5] = np.inf
+        assert_equal(stats.kstat(rows, 1, axis=1), [np.inf]*3 + [8.5, 10.5, 12.5])
+        assert_equal(stats.kstat(rows[:2, :], 1, axis=1), [np.inf]*2)
+        x[5] = np.nan
+        assert_equal(stats.kstat(rows[:2, :], 1, axis=1), [np.nan]*2)
+
+    @skip_xp_backends(np_only=True, reason="binary64 integer field width")
+    def test_window_carries(self, xp):
+        for e in (39, 42, 67, 68, 74):
+            x = np.full(129, 2.**e)
+            x[0] = 1.
+            rows = np.lib.stride_tricks.sliding_window_view(x, 128)
+            for data in (rows, rows.copy()):
+                assert_equal(stats.kstat(data, 1, axis=1),
+                             [(127*2**e+1)/128, 2.**e])
+                assert_equal(stats.kstat(data, 2, axis=1), [((2**e-1)**2)/128, 0.])
+
+    @skip_xp_backends(np_only=True, reason="overlapping binary64 rows")
+    @pytest.mark.parametrize('func, order, finite, omitted', [
+        (stats.kstat, 2, 1., .5), (stats.kstatvar, 1, 1/3, .25)])
+    def test_variance_window_nan_policy(self, func, order, finite, omitted, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        x = np.array([0., 1., np.nan, 2., 3., 4., 5., 6.])
+        rows = windows(x, 3)
+        # Omission changes both the numerator and the effective count.
+        for step in (1, -1):
+            a = rows[::step, ::step]
+            expected = np.array([np.nan]*3 + [finite]*3)[::step]
+            assert_equal(func(a, order, axis=1), expected)
+            assert_equal(func(a.T, n=order, axis=0), expected)
+            assert_equal(func(a, order, axis=1, keepdims=True), expected[:, None])
+            assert_equal(func(a, order, axis=1, nan_policy='omit'),
+                         np.array([omitted]*3 + [finite]*3)[::step])
+            with pytest.raises(ValueError, match='nan'):
+                func(a, order, axis=1, nan_policy='raise')
+
+        # The first excluded observation can follow complete windows.
+        x = np.arange(15.)
+        x[[4, 9]] = np.nan
+        rows = windows(x, 3)[::2]
+        want = [finite, np.nan, np.nan, finite, np.nan, finite, finite]
+        for step in (1, -1):
+            assert_equal(func(rows[::step, ::step], order, axis=1), want[::step])
+
+        # A NaN suppresses the invalid operation only in the rows it covers.
+        for data, want, invalid in [
+            ([0., np.inf, 1., -np.inf, 2., 3., 4.], [np.nan]*4 + [finite], 4),
+            ([np.inf, 1., np.nan, 2., 3., 4., np.inf, 5.],
+             [np.nan]*3 + [finite, np.nan, np.nan], 2),
+            ([2.**120, 1., np.nan, 2., 1., 0., -np.inf],
+             [np.nan]*3 + [finite, np.nan], 1),
+        ]:
+            rows = windows(np.asarray(data), 3)
+            for step in (1, -1):
+                with np.errstate(invalid='warn'), pytest.warns(RuntimeWarning) as seen:
+                    result = func(rows[::step, ::step], order, axis=1)
+                assert_equal(result, want[::step])
+                assert len(seen) == invalid
+
+    @skip_xp_backends(np_only=True, reason="overlapping NumPy strides")
+    def test_windows_recover_after_exception(self, xp):
+        data = np.zeros(384)
+        data[40::79] = 1.
+        data[91] = np.nan
+        data[202] = 2.**-500
+        data[299] = 2.**200
+        x = np.lib.stride_tricks.sliding_window_view(data, 32)[::3]
+        for f, j in [(stats.kstat, 3), (stats.kstat, 4), (stats.kstatvar, 2)]:
+            ref = f(x.copy(), j, axis=1)
+            assert_equal(f(x, j, axis=1), ref)
+            assert_equal(f(x[::-1, ::-1], j, axis=1), ref[::-1])
+        assert_equal(stats.kstat(x, 4, axis=1)[4], 1/32)
+        # A NaN in a window masks the invalid operation from infinity.
+        for f, j in [(stats.kstat, 3), (stats.kstat, 4), (stats.kstatvar, 2)]:
+            x = np.array([np.inf, 1., np.nan, 2., 3., 4., -np.inf, 5., 6., 7., 8., 9.])
+            rows = np.lib.stride_tricks.sliding_window_view(x, 5)
+            for a in (rows, rows[::-1, ::-1]):
+                with np.errstate(invalid='warn'), pytest.warns(RuntimeWarning) as seen:
+                    got = f(a, j, axis=1)
+                assert len(seen) == 4
+                assert_equal(np.isnan(got), np.isnan(a).any(axis=1) |
+                             np.isinf(a).any(axis=1))
+                with pytest.raises(ValueError, match='nan'):
+                    f(a, j, axis=1, nan_policy='raise')
+            x[0] = x[6] = 0.
+            assert_equal(f(rows, j, axis=1, nan_policy='omit'),
+                         f(rows.copy(), j, axis=1, nan_policy='omit'))
+
+    @skip_xp_backends(
+        np_only=True, reason="NumPy strides, signed zero, narrow midpoints"
+    )
+    def test_negative_stride_and_signed_zero_few_levels(self, xp):
+        rng = np.random.default_rng(27047)
+        arr = 1e6 + np.linspace(0., 100., 513)
+        mat = np.vstack([arr, rng.standard_normal(513)])
+        for f, orders in [(stats.kstat, (1, 2, 3, 4)), (stats.kstatvar, (1, 2))]:
+            for j in orders:
+                assert_equal(f(arr[::-1], j), f(arr, j))
+                ref = f(mat, j, axis=1)
+                assert_equal(f(mat[:, ::-1], j, axis=1), ref)
+                assert_equal(f(mat[::-1, ::-1], j, axis=1), ref[::-1])
+
+        sz = np.array([0., -0., 1., 2., 3.] * 100, dtype=np.float64)
+        ref_sz = [float(v) for v in _exact_kstat_ref(sz)]
+        for a in (sz, sz[::-1]):
+            got = [stats.kstat(a, 1), stats.kstat(a, 2),
+                   stats.kstat(a, 3), stats.kstat(a, 4),
+                   stats.kstatvar(a, 1), stats.kstatvar(a, 2)]
+            assert_equal(got, ref_sz)
+        imin = np.iinfo(np.int64).min
+        ix = np.array([imin, 0, 1, 2] * 50, dtype=np.int64)
+        ref_ix = [float(v) for v in _exact_kstat_ref(ix)]
+        assert_equal([stats.kstat(ix, j) for j in (1, 2, 3, 4)], ref_ix[:4])
+        assert_equal([stats.kstatvar(ix, j) for j in (1, 2)], ref_ix[4:])
+
+        for dt, step, eps, ulp in [(np.float32, 2.**-22, 2.**-80, 2.**-23),
+                                   (np.float16, 2.**-9, 2.**-24, 2.**-10)]:
+            base = np.zeros((3, 256), dtype=dt)
+            base[:, :64] = dt(4.)
+            base[:, 64:128] = dt(step)
+            base[:, -1] = np.array([-eps, 0., eps], dtype=dt)
+            exp = np.array([1., 1., 1. + ulp], dtype=dt)
+            for sign in (-1, 1):
+                got = stats.kstat(sign * base, 1, axis=1)
+                assert got.dtype == dt
+                assert_equal(got, sign * exp)
+
+    @skip_xp_backends(
+        np_only=True, reason="binary64 multiscale tails and Sterbenz guards"
+    )
+    def test_mirror_inversion_and_multiscale_tails(self, xp):
+        x = np.array([-9., -9., -9., -4., 4., 9., 9., 9.])
+        y = 54. / x
+        assert_equal(stats.kstat(x, 1), 0.)
+        assert_equal(stats.kstat(x, 3), 0.)
+        assert_equal(stats.kstat(y, 1), 0.)
+        assert_equal(stats.kstat(y, 3), 0.)
+        assert_equal(stats.kstatvar(x, 2), -1251/20)
+        assert_equal(stats.kstatvar(y, 2), 11377341/15680)
+        assert_equal(stats.kstatvar(y[::-1], 2), 11377341/15680)
+
+        z = np.zeros(32779)
+        z[0], z[1] = 1., -1.
+        assert_equal(stats.kstat(z, 1), 0.)
+        assert_equal(stats.kstat(z, 2), 2 / (z.size - 1))
+        z[32775] = 2.**50
+        assert_equal(stats.kstat(z, 1), 2.**50 / z.size)
+        z[32775] = 2.**-100
+        assert_equal(stats.kstat(z, 1), 2.**-100 / z.size)
+
+        base = 1e6 + np.linspace(0., 100., 1024)
+        for spike in (1e6 + 1e4, -1e6, 0.):
+            a = base.copy()
+            a[77] = spike
+            k2_ref = float(_exact_kstat_ref(a)[1])
+            assert_equal(stats.kstat(a, 2), k2_ref)
+            assert_equal(stats.kstat(a[::-1], 2), k2_ref)
+        for bad in (np.nan, np.inf, -np.inf):
+            a = base.copy()
+            a[77] = bad
+            with np.errstate(invalid='ignore'):
+                assert np.isnan(stats.kstat(a, 2))
+
+    @skip_xp_backends(np_only=True, reason="exact NumPy bool fast path")
+    def test_overlapping_boolean_bytes(self, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        # Noncanonical true bytes, both word boundaries and both directions.
+        x = np.resize(np.array([0, 2, 0, 255, 1, 0, 0], dtype=np.uint8), 520)
+        x[64:129] = 0
+        x[129:258] = 7
+        x.flags.writeable = False
+        for n in (4, 63, 64, 65, 127, 128, 129, 257):
+            for step in (1, n-1):
+                a = windows(x.view(bool), n)[::step]
+                for f, k in [(stats.kstat, j) for j in (1, 2, 3, 4)] + [
+                        (stats.kstatvar, 1), (stats.kstatvar, 2)]:
+                    want = f(a.view(np.uint8) != 0, k, axis=1)
+                    assert_equal(f(a, k, axis=1), want)
+                    assert_equal(f(a[::-1, ::-1].T, k, axis=0), want[::-1])
+
+    @skip_xp_backends(np_only=True, reason="two-level rolling windows")
+    def test_window_level_change(self, xp):
+        # A late second level, complement counts, then a third level
+        # partway through a step. Compare each occurrence to fractions.
+        for dtype, low, high in [(np.float64, -1.25, 2.**17),
+                                 (np.int64, -2**63, 2**63-1),
+                                 (np.uint64, 2**64-1, 0)]:
+            x = np.full(38, low, dtype=dtype)
+            x[[10, 11, 14, 15, 16, 18, 19, 20, 23, 25, 26, 28]] = high
+            x[30] = 3
+            x.flags.writeable = False
+            for step in (1, 3, 7):
+                a = np.lib.stride_tricks.sliding_window_view(x, 8)[::step]
+                refs = [_exact_kstat_ref(row) for row in a]
+                for f, k, col in [(stats.kstat, j, j-1) for j in range(1, 5)] + [
+                        (stats.kstatvar, 1, 4), (stats.kstatvar, 2, 5)]:
+                    want = np.array([float(row[col]) for row in refs])
+                    for s in (1, -1):
+                        got = f(a[::s, ::s], k, axis=1)
+                        assert_equal(got.view('u8'), want[::s].view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="overlapping two-level observations")
+    def test_level_boundaries(self, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        for n in (127, 128, 129, 257):
+            # The same first population permits three new ones, then a
+            # fall by two. A step of three can skip an unvisited count.
+            labels = np.zeros(n+12, dtype=np.uint8)
+            labels[3:5] = 2
+            labels[n:n+3] = 255
+            labels[n+6:n+8] = 1
+            for x in (labels.view(bool), np.where(labels, -1.25, 3.5),
+                      np.where(labels, -2.**-500, 2.**-500)):
+                rows = windows(x, n)[::3]
+                refs = [_exact_kstat_ref(row) for row in rows]
+                for f, k, j in [(stats.kstat, k, k-1) for k in range(1, 5)] + [
+                        (stats.kstatvar, 1, 4), (stats.kstatvar, 2, 5)]:
+                    want = np.array([float(r[j]) for r in refs])
+                    for s in (1, -1):
+                        got = f(rows[::s].T, k, axis=0)
+                        assert_equal(got.view('u8'), want[::s].view('u8'))
+
+        # With a tiny signed gap, third-order complements can round
+        # to opposite signed zeros. A balanced population is exact +0.
+        for n in (128, 130):
+            x = np.r_[np.zeros(n), np.full(n, 2.**-500)]
+            got = stats.kstat(windows(x, n), 3, axis=1)
+            want = np.zeros(n+1)
+            want[n//2+1:n] = -0.
+            assert_equal(got.view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="native mean continuation")
+    def test_mean_batch_continuation(self, xp):
+        from fractions import Fraction
+
+        # A later row leaves the common packed scale. Earlier outputs and
+        # the result allocation still belong to this same public call.
+        for n in (3, 129):
+            for dtype in (np.float64, np.int64, np.uint64):
+                for position in (0, 127, 128, 200):
+                    source = np.ones((257, n), dtype=dtype)
+                    source[position, 0] = 2.**-1000 if dtype == np.float64 else 2**40
+                    source[-2:] = 0
+                    if dtype == np.float64:
+                        source[-2, 0] = -np.finfo(float).smallest_subnormal
+                        source[-1] = -0.
+                    want = np.ones(len(source))
+                    for i in (position, len(source)-2, len(source)-1):
+                        want[i] = float(sum(Fraction(x.item()) for x in source[i])/n)
+                    for data in (source, np.asfortranarray(source)):
+                        data.flags.writeable = False
+                        result = stats.kstat(data, 1, axis=1)
+                        assert_equal(result.view('u8'), want.view('u8'))
+                        assert not np.shares_memory(result, data)
+
+    @skip_xp_backends(np_only=True, reason="integer batch fields")
+    def test_mean_integer_batch_full_range(self, xp):
+        from fractions import Fraction
+
+        for dtype in (np.int64, np.uint64):
+            limits = np.iinfo(dtype)
+            for n in (1, 2, 3, 127, 128, 129, 255, 256, 257, 4097):
+                source = np.empty((7, n), dtype=dtype)
+                source[0] = limits.max
+                source[1] = limits.min
+                source[2] = np.resize(np.array([limits.max, limits.min], dtype=dtype), n)
+                source[3] = np.resize(np.array([limits.max, 0, 1], dtype=dtype), n)
+                source[4] = np.resize(np.array([limits.min, 1, 0], dtype=dtype), n)
+                source[5] = 0
+                source[6] = np.arange(n, dtype=dtype)
+                want = np.array([float(sum(Fraction(x.item()) for x in row)/n)
+                                 for row in source])
+                # Cross vector and batch boundaries, retaining a scalar tail.
+                source = np.resize(source, (129, n))
+                want = np.resize(want, len(source))
+                for data in (source, np.asfortranarray(source), source[:, ::-1]):
+                    data.flags.writeable = False
+                    result = stats.kstat(data, 1, axis=1)
+                    assert_equal(result.view('u8'), want.view('u8'))
+
+            # The former 32-bit value guard also imposed a 2^21 count cut.
+            # Full integer totals fit the existing 128-bit path beyond it.
+            n = (1 << 21) + 1
+            source = np.full((2, n), limits.max, dtype=dtype)
+            source[0, ::2] = limits.min
+            want = np.array([float(Fraction(((n+1)//2)*int(limits.min)
+                                            + (n//2)*int(limits.max), n)),
+                             float(limits.max)])
+            for data in (source, np.asfortranarray(source)):
+                data.flags.writeable = False
+                assert_equal(stats.kstat(data, 1, axis=1).view('u8'), want.view('u8'))
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_scale_probe_same_return_different_continuations(self, xp):
+        for dtype in (np.float16, np.float32, np.float64):
+            n = 8193
+            a = np.ones(n, dtype=dtype)
+            b = a.copy()
+            # Both first two probe positions are 1. The later value is
+            # outside that provisional field and must still be admitted.
+            b[-2] = 1024.
+            refs = [_exact_kstat_ref(row) for row in (a, b)]
+            for row, ref in zip((a, b), refs):
+                for view in (row, row[::-1], np.repeat(row, 2)[::2]):
+                    for order in (1, 2):
+                        assert_equal(stats.kstat(view, order),
+                                     dtype(float(ref[order-1])))
+            assert stats.kstat(a, 1) != stats.kstat(b, 1)
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_scale_retry_preserves_unvisited_peak(self, xp):
+        # A late upper outlier forces a retry. An earlier, smaller value has
+        # already been admitted; a larger value in the unvisited suffix must
+        # still participate in the exact peak and the final statistic.
+        n = 8193
+        for dtype in (np.float16, np.float32, np.float64):
+            for pos in (200, n // 2, n - 2):
+                for later in (False, True):
+                    row = np.ones(n, dtype=dtype)
+                    row[160] = -8.
+                    row[pos] = -1024.
+                    if later:
+                        row[-1] = 2048.
+                    ref = _exact_kstat_ref(row)
+                    for data in (row, row[::-1], np.repeat(row, 2)[::2]):
+                        for order in (1, 2):
+                            assert_equal(stats.kstat(data, order),
+                                         dtype(float(ref[order - 1])))
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_zero_samples_recover_later_scale(self, xp):
+        n = 8193
+        for dtype in (np.float16, np.float32, np.float64):
+            row = np.zeros(n, dtype=dtype)
+            # Every position in the record probe is zero. The
+            # first nonzero proposes a scale; a later one needs a retry.
+            row[2] = 0.25
+            row[4] = 1024.
+            row[6] = -2.**-10
+            ref = _exact_kstat_ref(row)
+            for data in (row, row[::-1], np.repeat(row, 2)[::2]):
+                for order in (1, 2):
+                    want = dtype(float(ref[order-1]))
+                    assert_equal(stats.kstat(data, order), want)
+            for value in (np.inf, np.nan):
+                data = row.copy()
+                data[4] = value
+                with np.errstate(all='ignore'):
+                    if np.isnan(value):
+                        assert np.isnan(stats.kstat(data, 1))
+                    else:
+                        assert_equal(stats.kstat(data, 1), np.inf)
+            assert_equal(stats.kstat(np.zeros(n, dtype=dtype), 1), dtype(0))
+            late = np.zeros(n, dtype=dtype)
+            late[-3] = -0.25
+            assert_equal(stats.kstat(late, 1), dtype(float(Fraction(-1, 4*n))))
+            late[-3] = -0.
+            assert_equal(stats.kstat(late, 1), dtype(0))
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_zero_guard_and_tail(self, xp):
+        for n in (4097, 8193):
+            x = np.ones(n)
+            x[::3] = 0.
+            x[1::6] = -0.
+            for tail in (False, True):
+                row = x.copy()
+                if tail:
+                    row[n//2] = 2.**-45
+                want = float(_exact_kstat_ref(row)[0])
+                for data in (row, row[::-1]):
+                    got = stats.kstat(data, 1)
+                    assert_equal(got, want)
+            for pos in (0, n//2, n-1):
+                row = x.copy()
+                row[pos] = np.inf
+                assert_equal(stats.kstat(row, 1), np.inf)
+            for scale in (-400, 0, 400):
+                row = np.ldexp(x, scale)
+                row[1] = np.ldexp(1., scale-45)
+                row[n//2] = -np.ldexp(1., scale-46)
+                row[-1] = np.ldexp(1., scale+40)
+                want = float(_exact_kstat_ref(row)[0])
+                for data in (row, row[::-1], np.repeat(row, 2)[::2]):
+                    assert_equal(stats.kstat(data, 1), want)
+        a = np.ones(8193)
+        a[::7] = 2.**-45
+        b = a.copy()
+        b[1] = 0.5
+        for row in (a, b):
+            assert_equal(stats.kstat(row, 1), float(_exact_kstat_ref(row)[0]))
+        assert stats.kstat(a, 1) != stats.kstat(b, 1)
+
+    @skip_xp_backends(np_only=True, reason="late support and policy changes")
+    def test_long_window_departures(self, xp):
+        windows = np.lib.stride_tricks.sliding_window_view
+        x = np.full(147, -2**63, dtype=np.int64)
+        x[131:139] = 2**63-1
+        x[139] = 17
+        rows = windows(x, 129)[::3]
+        refs = [_exact_kstat_ref(row) for row in rows]
+        for f, k, j in [(stats.kstat, k, k-1) for k in range(1, 5)] + [
+                (stats.kstatvar, 1, 4), (stats.kstatvar, 2, 5)]:
+            want = np.array([float(r[j]) for r in refs])
+            for s in (1, -1):
+                assert_equal(f(rows[::s, ::-1], k, axis=1), want[::s])
+        y = np.resize([1., 2.], 266)
+        y[131] = np.nan
+        rows = windows(y, 129)
+        for f, k in ((stats.kstat, 4), (stats.kstatvar, 2)):
+            full = f(rows, k, axis=1)
+            starts = np.arange(len(rows))
+            assert_equal(np.isnan(full), (starts >= 3) & (starts <= 131))
+            omitted = f(rows, k, axis=1, nan_policy='omit')
+            assert_equal(omitted[3], f(np.delete(rows[3], 128), k))
+            with pytest.raises(ValueError, match="nan"):
+                f(rows, k, axis=1, nan_policy='raise')
+
+    @skip_xp_backends(np_only=True, reason="exact NumPy bool fast path")
+    def test_bool_exact_multidim(self, xp):
+        def exact_bool(row):
+            n = len(row)
+            c = int(np.count_nonzero(row))
+            if n == 1:
+                return [float(Fraction(c, 1))]
+            p, d = c * (n - c), n - 2 * c
+            k1 = Fraction(c, n)
+            k2 = Fraction(p, n*(n - 1))
+            v1 = k2 / n
+            if n == 2:
+                return [float(k1), float(k2), float(v1)]
+            k3 = Fraction(p*d, n*(n - 1)*(n - 2))
+            if n == 3:
+                return [float(k1), float(k2), float(k3), float(v1)]
+            k4 = Fraction(p*(n*(n + 1) - 6*p), n*(n - 1)*(n - 2)*(n - 3))
+            v2 = Fraction(p*((2*n - 3)*d*d - n*(n - 2)),
+                          2*n*n*(n - 1)**2*(n - 2)*(n - 3))
+            return [float(v) for v in (k1, k2, k3, k4, v1, v2)]
+
+        rng = np.random.default_rng(27048)
+        for arr in [
+            np.array([True]),
+            np.array([False, True, False, True, True]),
+            np.zeros(200, dtype=bool),
+            np.ones(200, dtype=bool),
+            rng.random(1000) < 0.37,
+            np.frombuffer(b'\x02\x00\x05\x00\x01\x03\x00\x07', dtype=bool),
+        ]:
+            ref = exact_bool(arr)
+            k1 = stats.kstat(arr, 1)
+            assert k1.dtype == np.float64 and k1.ndim == 0
+            assert_equal(k1, ref[0])
+            if arr.size >= 4:
+                for a in (arr, arr[::-1]):
+                    got = [stats.kstat(a, 1), stats.kstat(a, 2),
+                           stats.kstat(a, 3), stats.kstat(a, 4),
+                           stats.kstatvar(a, 1), stats.kstatvar(a, 2)]
+                    assert all(g.dtype == np.float64 for g in got)
+                    assert_equal(got, ref)
+        mat = rng.random((7, 25)) < 0.42
+        for axis in (0, 1):
+            slices = mat if axis == 1 else mat.T
+            refs = np.array([exact_bool(r) for r in slices])
+            for idx, (f, j) in enumerate([(stats.kstat, 1), (stats.kstat, 2),
+                                          (stats.kstat, 3), (stats.kstat, 4),
+                                          (stats.kstatvar, 1), (stats.kstatvar, 2)]):
+                got = f(mat, j, axis=axis)
+                assert got.dtype == np.float64 and got.shape == (len(slices),)
+                assert_equal(got, refs[:, idx])
+        assert_equal(stats.kstat(mat, 4, axis=None), exact_bool(mat.ravel())[3])
+        bcast = np.broadcast_to(mat[0], (5, 25))
+        out = stats.kstatvar(bcast, 2, axis=1)
+        assert out.shape == (5,) and out.dtype == np.float64
+        assert_equal(out, np.full(5, exact_bool(mat[0])[5]))
+
+    @skip_xp_backends(np_only=True, reason="exact NumPy layout & zero-stride check")
+    def test_zero_stride_and_keepdims_batch_mean(self, xp):
+        z0 = np.broadcast_to(np.array([-0.0], dtype=np.float64), (8,))
+        for n in (1, 2, 3, 4):
+            val = stats.kstat(z0, n)
+            assert val == 0.0 and not np.signbit(val)
+        big = np.broadcast_to(np.array([2**53 + 1], dtype=np.int64), (8,))
+        assert_equal(stats.kstat(big, 1), float(2**53))
+        assert_equal(stats.kstat(big, 2), 0.0)
+        rng = np.random.default_rng(27049)
+        mat = rng.normal(size=(64, 32))
+        res0 = stats.kstat(mat, 1, axis=0, keepdims=True)
+        res1 = stats.kstat(mat, 1, axis=1, keepdims=True)
+        assert res0.shape == (1, 32) and res1.shape == (64, 1)
+        assert_equal(res0[0], stats.kstat(mat, 1, axis=0))
+        assert_equal(res1[:, 0], stats.kstat(mat, 1, axis=1))
+
+    @skip_xp_backends(np_only=True, reason="exact NumPy rounding")
+    def test_fast_paths_match_exact_oracle(self, xp):
+        rng = np.random.default_rng(27050)
+        fmt_spec = {
+            np.float16: (11, -14, 15, np.uint16),
+            np.float32: (24, -126, 127, np.uint32),
+            np.float64: (53, -1022, 1023, np.uint64),
+        }
+
+        def assert_exact_1d(arr, order, var):
+            out_dt = (np.float16 if arr.dtype.type is np.float16
+                      else (np.float32 if arr.dtype.type is np.float32
+                            else np.float64))
+            p, emin, emax, ut = fmt_spec[out_dt]
+            got = (stats.kstatvar(arr, order // 2)
+                   if var else stats.kstat(arr, order))
+            q_all = _exact_kstat_ref(arr)
+            q = q_all[4 if order == 2 else 5] if var else q_all[order - 1]
+            assert got.dtype == out_dt and got.ndim == 0
+            assert int(got.view(ut)) == _rn_even_bits(q, p, emin, emax)
+            return got
+
+        f64_long = rng.standard_normal(512)
+        f64_shift = 1e6 + np.linspace(0., 100., 513)
+        f32_long = rng.standard_normal(1024).astype(np.float32)
+        f16_long = rng.uniform(-2.0, 2.0, 1024).astype(np.float16)
+        f32_mid = np.zeros(256, dtype=np.float32)
+        f32_mid[:64] = np.float32(4.0)
+        f32_mid[64:128] = np.float32(2.0**-22)
+        f32_mid[-1] = np.float32(2.0**-80)
+        wide_row = np.array([1.0, 2.0, 3.0, 4.0, 2.0**220] + [0.0] * 251)
+        sym_grid = np.linspace(-2.0, 2.0, 257)
+        trans_i64 = np.arange(257, dtype=np.int64) + 2**54
+        short_compact = np.array([0, 3, 5, 6, 9, 10, 12, 15], dtype=np.int64)
+        short_words = np.arange(32, dtype=np.int64) * ((1 << 20) + 1)
+
+        for arr, order, var in [
+            (np.broadcast_to(np.array([-0.0]), (16,)), 1, False),
+            (rng.random(512) < 0.4, 4, True),
+            (f32_long, 2, False),
+            (f32_long, 4, True),
+            (f32_long[::2], 4, True),
+            (f16_long, 2, False),
+            (f16_long, 4, True),
+            (f32_mid, 1, False),
+            (np.arange(257, dtype=np.int64), 1, False),
+            (np.arange(257, dtype=np.int64), 2, False),
+            (f64_long, 2, False),
+            (f64_long[::2], 2, False),
+            (f64_long[::2], 4, True),
+            (f64_shift, 2, False),
+            (short_compact, 4, False),
+            (short_words, 4, False),
+            (np.tile([0.0, 1.0, 2.0, 3.0], 64), 4, False),
+            (f64_long, 4, True),
+            (rng.standard_normal(4500), 4, False),
+            (sym_grid, 3, False),
+            (trans_i64, 4, False),
+            (wide_row, 4, False),
+        ]:
+            assert_exact_1d(arr, order, var)
+
+        # Pearson kurtosis sign boundary (N = 137, >4 distinct levels):
+        # exact V crosses zero between adjacent float64 values of delta
+        # (+3.256e-36 vs -3.686e-37), sitting ~12 orders of magnitude inside
+        # ks_enclose's ~1e-24 error radius so the enclosure straddles zero.
+        u_bi = np.concatenate([
+            np.linspace(-1.0 - 1e-4, -1.0 + 1e-4, 67),
+            np.linspace(1.0 - 1e-4, 1.0 + 1e-4, 67),
+        ])
+        t_f = 1.308394589776343
+        for delta, want_pos in [(1.0026260033391207e-08, True),
+                                (1.0026260033391208e-08, False)]:
+            sample = np.concatenate([u_bi, [-t_f, t_f, delta]])
+            got = assert_exact_1d(sample, 4, True)
+            assert bool(got > 0.0) is want_pos
+            assert abs(float(got)) < 1e-35
+
 
 @make_xp_test_case(stats.kstatvar)
 class TestKstatVar:
