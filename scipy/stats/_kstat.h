@@ -827,9 +827,15 @@ static inline ks_int ks_extend(ks_u128 value)
     return a;
 }
 
-static inline int ks_finish(ks_u128 p, uint64_t tail, uint64_t den,
-                            int dbits, int scale, int neg, double *out)
+/* Encode the requested binary format directly from the retained quotient,
+ * remainder and discarded numerator. The binary64 caller uses the same
+ * operation; no intermediate binary64 value is needed for a narrower one. */
+static inline uint64_t ks_finish_bits(ks_u128 p, uint64_t tail, uint64_t den,
+                                      int dbits, int scale, int neg, int out_bits)
 {
+    int precision = out_bits == 16 ? 11 : (out_bits == 32 ? 24 : 53);
+    int emin = out_bits == 16 ? -14 : (out_bits == 32 ? -126 : -1022);
+    int emax = out_bits == 16 ? 15 : (out_bits == 32 ? 127 : 1023);
     uint64_t rem = 0, q;
     if (dbits <= 10 && ks_u128_hi(p) == 0) {
         uint64_t plo = ks_u128_lo(p);
@@ -840,18 +846,15 @@ static inline int ks_finish(ks_u128 p, uint64_t tail, uint64_t den,
     }
     int guard = 1 + (int)(q >> 54);
     int exponent = guard + 52 + scale;
-    /* q has 54 or 55 bits. At the bottom of the normal range the
-     * rounding grid stops shrinking: use units of 2^-1074 directly.
-     * The largest shift here is 55. Round once, retaining the remainder
-     * and every discarded quotient bit even at half a subnormal. */
-    uint64_t sign = (uint64_t)neg << 63;
-    if (exponent < -1075 || exponent > 1023) {
-        *out = ks_real(sign | (exponent > 1023 ? UINT64_C(0x7ff0000000000000) : 0));
-        return 1;
+    uint64_t sign = (uint64_t)neg << (out_bits - 1);
+    if (exponent < emin - precision || exponent > emax) {
+        return sign | (exponent > emax
+                       ? ((uint64_t)(2 * emax + 1) << (precision - 1)) : 0);
     }
-    if (exponent < -1022) {
-        guard += -1022 - exponent;
-        exponent = -1022;
+    guard += 53 - precision;
+    if (exponent < emin) {
+        guard += emin - exponent;
+        exponent = emin;
     }
     uint64_t half = (q >> (guard - 1)) & 1;
     uint64_t sticky = tail | rem | (q & ((UINT64_C(1) << (guard - 1)) - 1));
@@ -859,13 +862,18 @@ static inline int ks_finish(ks_u128 p, uint64_t tail, uint64_t den,
     q += half && (sticky || (q & 1));
     /* A carry can produce the first normal or infinity. Exact zero
      * returned earlier. A nonzero value rounding to zero keeps its sign. */
-    uint64_t result = sign | (((uint64_t)(exponent + 1022) << 52) + q);
-    *out = ks_real(result);
+    return sign | (((uint64_t)(exponent + emax - 1) << (precision - 1)) + q);
+}
+
+static inline int ks_finish(ks_u128 p, uint64_t tail, uint64_t den,
+                            int dbits, int scale, int neg, double *out)
+{
+    *out = ks_real(ks_finish_bits(p, tail, den, dbits, scale, neg, 64));
     return 1;
 }
 
-static inline int ks_round(ks_int a, uint64_t den, int dbits, int scale,
-                           double *out)
+static inline uint64_t ks_round_bits(ks_int a, uint64_t den, int dbits,
+                                     int scale, int out_bits)
 {
     int neg = (int)(a.x[4] >> 63);
     if (neg) {
@@ -875,8 +883,7 @@ static inline int ks_round(ks_int a, uint64_t den, int dbits, int scale,
     int top = 4;
     while (top >= 0 && !a.x[top]) --top;
     if (top < 0) {
-        *out = 0.0;
-        return 1;
+        return 0;
     }
     int bits = 64 * top + 64 - ks_clz64(a.x[top]);
     int cut = bits - dbits - 54;
@@ -894,7 +901,14 @@ static inline int ks_round(ks_int a, uint64_t den, int dbits, int scale,
         tail = s ? (a.x[j] & (((uint64_t)1 << s) - 1)) : 0;
         for (int i = 0; i < j; ++i) tail |= a.x[i];
     }
-    return ks_finish(p, tail, den, dbits, scale + cut, neg, out);
+    return ks_finish_bits(p, tail, den, dbits, scale + cut, neg, out_bits);
+}
+
+static inline int ks_round(ks_int a, uint64_t den, int dbits, int scale,
+                           double *out)
+{
+    *out = ks_real(ks_round_bits(a, den, dbits, scale, 64));
+    return 1;
 }
 
 static inline int ks_mean_round_u128(ks_u128 sum, uint64_t den, int dbits,
@@ -942,6 +956,34 @@ static inline int ks_mean_round_u128(ks_u128 sum, uint64_t den, int dbits,
         p = ks_u128_shr(a, cut);
     }
     return ks_finish(p, tail, den, dbits, scale + cut, neg, out);
+}
+
+static inline uint64_t ks_mean_narrow_bits(ks_u128 sum, uint64_t den, int dbits,
+                                            int scale, int out_bits)
+{
+#if defined(__SIZEOF_INT128__) && !defined(KSTAT_PORTABLE)
+    if (!(den & (den - 1))) {
+        int neg = ks_u128_neg_bit(sum);
+        ks_u128 magnitude = neg ? ks_u128_neg(sum) : sum;
+        uint64_t hi = ks_u128_hi(magnitude), lo = ks_u128_lo(magnitude);
+        if (!hi && !lo) return 0;
+        int bits = hi ? 128 - ks_clz64(hi) : 64 - ks_clz64(lo);
+        int precision = out_bits == 16 ? 11 : 24;
+        int emin = out_bits == 16 ? -14 : -126;
+        int emax = out_bits == 16 ? 15 : 127;
+        int e = scale + bits - dbits;
+        if (e >= emin && e <= emax) {
+            ks_u128 aligned = magnitude << (128 - bits);
+            ks_u128 fraction = aligned ^ ((ks_u128)1 << 127);
+            fraction += (((ks_u128)1 << (127 - precision)) - 1)
+                        + ((aligned >> (128 - precision)) & 1);
+            uint64_t head = ((uint64_t)neg << (out_bits - 1))
+                            | ((uint64_t)(e + emax) << (precision - 1));
+            return head + (uint64_t)(fraction >> (128 - precision));
+        }
+    }
+#endif
+    return ks_round_bits(ks_extend(sum), den, dbits, scale, out_bits);
 }
 
 static inline ks_u128 ks_join(uint64_t hi, uint64_t lo)
@@ -2824,9 +2866,11 @@ static inline void ks_widen_f16(const uint16_t *src, uint64_t *dst, size_t n)
 }
 
 /* Zero-heap certified order-1/2 narrow-float path across arbitrary byte_stride. */
-static inline int ks_fields_narrow(const uint8_t *row_ptr, ptrdiff_t byte_stride,
-                                   int is_f16, int n, int order, uint64_t den,
-                                   int dbits, double *out)
+/* Return 2 when target contains certified bits in the requested format,
+ * 1 when out contains a binary64 result, and 0 when neither is established. */
+static inline int ks_fields_narrow_result(const uint8_t *row_ptr, ptrdiff_t byte_stride,
+                                          int is_f16, int n, int order, uint64_t den,
+                                          int dbits, double *out, uint64_t *target)
 {
     if (n <= 128 || n >= (1 << 21) || (order != 1 && order != 2)
             || fegetround() != FE_TONEAREST) {
@@ -2946,9 +2990,17 @@ retry_narrow:
             int64_t chunk_signed = (int64_t)(chunk_acc - (uint64_t)(end - start) * H_bits);
             total_sum += (ks_pair)(__int128)chunk_signed;
         }
-        if (ok_direct && ks_mean_round(total_sum, den, dbits, e - 50, out)) {
-            ks_restore_speculative_fp(prior_fp);
-            return 1;
+        if (ok_direct) {
+            if (target) {
+                *target = ks_mean_narrow_bits(total_sum, den, dbits, e - 50,
+                                              is_f16 ? 16 : 32);
+                ks_restore_speculative_fp(prior_fp);
+                return 2;
+            }
+            if (ks_mean_round(total_sum, den, dbits, e - 50, out)) {
+                ks_restore_speculative_fp(prior_fp);
+                return 1;
+            }
         }
         ks_restore_speculative_fp(prior_fp);
     }
@@ -3034,6 +3086,20 @@ retry_narrow:
                           b - (uint64_t)n * ks_bits(l));
     if (order == 1) {
         if (tails) {
+            if (target) {
+                int bits = is_f16 ? 16 : 32;
+                uint64_t lower = ks_round_bits(ks_extend(2 * sum - tails),
+                                                den, dbits, e - 85, bits);
+                uint64_t upper = ks_round_bits(ks_extend(2 * sum + tails),
+                                                den, dbits, e - 85, bits);
+                if (lower == upper) {
+                    *target = lower;
+                    ks_restore_speculative_fp(prior_fp);
+                    return 2;
+                }
+                ks_restore_speculative_fp(prior_fp);
+                return 0;
+            }
             double other;
             if (ks_round(ks_extend(2 * sum - tails), den, dbits, e - 85, out)
                     && ks_round(ks_extend(2 * sum + tails), den, dbits, e - 85, &other)
@@ -3043,6 +3109,12 @@ retry_narrow:
             }
             ks_restore_speculative_fp(prior_fp);
             return 0;
+        }
+        if (target) {
+            *target = ks_mean_narrow_bits(sum, den, dbits, e - 84,
+                                          is_f16 ? 16 : 32);
+            ks_restore_speculative_fp(prior_fp);
+            return 2;
         }
         if (ks_round(ks_extend(sum), den, dbits, e - 84, out)) {
             ks_restore_speculative_fp(prior_fp);
@@ -3068,6 +3140,18 @@ retry_narrow:
     if (!(lower.x[4] >> 63)) {
         ks_int upper = center;
         ks_addmul(&upper, &bound, 2, 1, 0);
+        if (target) {
+            int bits = is_f16 ? 16 : 32;
+            uint64_t lo = ks_round_bits(lower, den, dbits, 2 * (e - 84), bits);
+            uint64_t hi = ks_round_bits(upper, den, dbits, 2 * (e - 84), bits);
+            if (lo == hi) {
+                *target = lo;
+                ks_restore_speculative_fp(prior_fp);
+                return 2;
+            }
+            ks_restore_speculative_fp(prior_fp);
+            return 0;
+        }
         double other;
         if (ks_round(lower, den, dbits, 2 * (e - 84), out)
                 && ks_round(upper, den, dbits, 2 * (e - 84), &other)
@@ -3083,6 +3167,14 @@ retry_narrow:
                          is_f16 ? KS_FMT_F16 : KS_FMT_F32,
                          order, den, dbits, out);
 #endif
+}
+
+static inline int ks_fields_narrow(const uint8_t *row_ptr, ptrdiff_t byte_stride,
+                                   int is_f16, int n, int order, uint64_t den,
+                                   int dbits, double *out)
+{
+    return ks_fields_narrow_result(row_ptr, byte_stride, is_f16, n, order,
+                                   den, dbits, out, NULL);
 }
 
 /* Exact low-order and short-row (n <= 128) fixed-width kernels. */
@@ -4565,6 +4657,14 @@ static inline int ks_fields_narrow(const uint8_t *row_ptr, ptrdiff_t byte_stride
     return ks_fields_c17(row_ptr, byte_stride, n,
                          is_f16 ? KS_FMT_F16 : KS_FMT_F32,
                          order, den, dbits, out);
+}
+
+static inline int ks_fields_narrow_result(const uint8_t *row_ptr, ptrdiff_t byte_stride,
+                                          int is_f16, int n, int order, uint64_t den,
+                                          int dbits, double *out, uint64_t *target)
+{
+    (void)target;
+    return ks_fields_narrow(row_ptr, byte_stride, is_f16, n, order, den, dbits, out);
 }
 #endif
 

@@ -74,6 +74,8 @@ cdef extern from "_kstat.h" nogil:
                  uint64_t, uint64_t, double *) noexcept
     int ks_fields_narrow(const uint8_t *, ptrdiff_t, int, int, int,
                          uint64_t, int, double *) noexcept
+    int ks_fields_narrow_result(const uint8_t *, ptrdiff_t, int, int, int,
+                                uint64_t, int, double *, uint64_t *) noexcept
 
 
 cdef inline uint64_t _narrow_bits(double val, int out_bits) noexcept nogil:
@@ -1197,13 +1199,14 @@ def _kstat(data, int order, axis, bint variance=False):
             for i in range(nrows):
                 row_ptr = base_ptr + offset
                 if packed and n > 128 and order <= 2:
-                    ok = ks_fields_narrow(row_ptr, inner_stride, half, <int>n,
-                                          order, den, dbits, &fval)
-                    if ok and ks_midpoint(fval, out_bits):
+                    ok = ks_fields_narrow_result(row_ptr, inner_stride, half,
+                                                 <int>n, order, den, dbits,
+                                                 &fval, &bits_n)
+                    if ok == 1 and ks_midpoint(fval, out_bits):
                         ok = 0
-                    if ok:
+                    if ok == 1:
                         bits_n = _narrow_bits(fval, out_bits)
-                    else:
+                    elif not ok:
                         with gil:
                             bits_n = _wide_row(row_ptr, inner_stride, n,
                                                fmt_code, order, variance,
