@@ -4804,6 +4804,35 @@ if probe_flag:
                                 assert int(got.view(word)) == want
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_mean_format_interoperation_retains_source(self, xp):
+        # These are the same represented occurrences in each input format.
+        # A binary32 result alone loses the part above the binary16 midpoint.
+        half = np.ones(8192, dtype=np.float16)
+        half[:len(half)//2] = np.nextafter(np.float16(1), np.float16(np.inf))
+        half[-2:] = (2, np.nextafter(np.float16(0), np.float16(1)))
+        exact = sum(Fraction(float(x)) for x in half)/len(half)
+        assert exact == 1 + Fraction(1, 2**11) + Fraction(1, 2**37)
+        results = {}
+        for dtype, word, p, emin, emax in (
+                (np.float16, 'u2', 11, -14, 15),
+                (np.float32, 'u4', 24, -126, 127),
+                (np.float64, 'u8', 53, -1022, 1023)):
+            values = half.astype(dtype)
+            for sign in (-1, 1):
+                signed = sign*values
+                want = _rn_even_bits(sign*exact, p, emin, emax)
+                for row in (signed, signed[::-1], np.repeat(signed, 2)[::2]):
+                    got = np.asarray(stats.kstat(row, 1))
+                    assert got.dtype == np.dtype(dtype)
+                    assert int(got.view(word)) == want
+                results[dtype, sign] = got
+        for sign in (-1, 1):
+            # Both results come from the same source, but narrowing the
+            # intermediate binary32 answer is not a return to that source.
+            assert (results[np.float32, sign].astype(np.float16).view('u2')
+                    != results[np.float16, sign].view('u2'))
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_narrow_mean_underflow_keeps_sign(self, xp):
         # Different counts and layouts preserve the signed result when one
         # represented source value contributes less than half a target unit.
