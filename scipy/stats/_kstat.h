@@ -831,13 +831,13 @@ static inline ks_int ks_extend(ks_u128 value)
  * remainder and discarded numerator. The binary64 caller uses the same
  * operation; no intermediate binary64 value is needed for a narrower one. */
 static inline uint64_t ks_finish_bits(ks_u128 p, uint64_t tail, uint64_t den,
-                                      int dbits, int scale, int neg, int out_bits)
+                                      int scale, int neg, int out_bits)
 {
     int precision = out_bits == 16 ? 11 : (out_bits == 32 ? 24 : 53);
     int emin = out_bits == 16 ? -14 : (out_bits == 32 ? -126 : -1022);
     int emax = out_bits == 16 ? 15 : (out_bits == 32 ? 127 : 1023);
     uint64_t rem = 0, q;
-    if (dbits <= 10 && ks_u128_hi(p) == 0) {
+    if (ks_u128_hi(p) == 0) {
         uint64_t plo = ks_u128_lo(p);
         q = plo / den;
         rem = plo - q * den;
@@ -866,9 +866,9 @@ static inline uint64_t ks_finish_bits(ks_u128 p, uint64_t tail, uint64_t den,
 }
 
 static inline int ks_finish(ks_u128 p, uint64_t tail, uint64_t den,
-                            int dbits, int scale, int neg, double *out)
+                            int scale, int neg, double *out)
 {
-    *out = ks_real(ks_finish_bits(p, tail, den, dbits, scale, neg, 64));
+    *out = ks_real(ks_finish_bits(p, tail, den, scale, neg, 64));
     return 1;
 }
 
@@ -901,7 +901,7 @@ static inline uint64_t ks_round_bits(ks_int a, uint64_t den, int dbits,
         tail = s ? (a.x[j] & (((uint64_t)1 << s) - 1)) : 0;
         for (int i = 0; i < j; ++i) tail |= a.x[i];
     }
-    return ks_finish_bits(p, tail, den, dbits, scale + cut, neg, out_bits);
+    return ks_finish_bits(p, tail, den, scale + cut, neg, out_bits);
 }
 
 static inline int ks_round(ks_int a, uint64_t den, int dbits, int scale,
@@ -942,7 +942,7 @@ static inline uint64_t ks_mean_aligned_bits(ks_u128 a, int bits, int neg,
                         | ((uint64_t)(e + emax) << (precision - 1));
         return head + (uint64_t)(fraction >> (128 - precision));
     }
-    return ks_finish_bits(aligned >> 74, (aligned << 54) != 0, 1, 1,
+    return ks_finish_bits(aligned >> 74, (aligned << 54) != 0, 1,
                           scale + bits - 54 - (dbits - 1), neg, out_bits);
 }
 #endif
@@ -977,7 +977,7 @@ static inline int ks_mean_round_u128(ks_u128 sum, uint64_t den, int dbits,
         }
         p = ks_u128_shr(a, cut);
     }
-    return ks_finish(p, tail, den, dbits, scale + cut, neg, out);
+    return ks_finish(p, tail, den, scale + cut, neg, out);
 }
 
 static inline uint64_t ks_mean_narrow_bits(ks_u128 sum, uint64_t den, int dbits,
@@ -1682,7 +1682,7 @@ static inline int ks_round_diff6(ks_int f, uint64_t left, ks_int dd,
         tail = s ? (mag.x[j] & (((uint64_t)1 << s) - 1)) : 0;
         for (int i = 0; i < j; ++i) tail |= mag.x[i];
     }
-    return ks_finish(p, tail, den, dbits, scale + cut, neg, out);
+    return ks_finish(p, tail, den, scale + cut, neg, out);
 }
 
 /* Count up to four distinct bit patterns (canonicalizing -0.0 to +0.0 for
