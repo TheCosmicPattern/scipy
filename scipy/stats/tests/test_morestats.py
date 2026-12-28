@@ -4804,6 +4804,30 @@ if probe_flag:
                                 assert int(got.view(word)) == want
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_mean_retains_odd_denominator_source_fraction(self, xp):
+        # These rows retain the same quotient and remainder but alter the
+        # discarded source fraction. Both signs and endpoint parities matter.
+        for dtype, word, p, emin, emax in (
+                (np.float16, 'u2', 11, -14, 15),
+                (np.float32, 'u4', 24, -126, 127),
+                (np.float64, 'u8', 53, -1022, 1023)):
+            for parity in (0, 1):
+                quotient = 3*(1 << (p-2)) + parity
+                step = Fraction(1, 1 << (p-1))
+                for tail in range(4):
+                    for sign in (-1, 1):
+                        row = sign*np.array([float(2*quotient*step),
+                                             float((quotient+1)*step),
+                                             float(Fraction(tail, 1 << (p+1)))],
+                                            dtype=dtype)
+                        expected = sign*(quotient + (tail > 2 or
+                                                     (tail == 2 and parity)))*step
+                        want = _rn_even_bits(expected, p, emin, emax)
+                        for view in (row, row[::-1], np.repeat(row, 2)[::2]):
+                            got = np.asarray(stats.kstat(view, 1))
+                            assert int(got.view(word)) == want
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_mean_format_interoperation_retains_source(self, xp):
         # These are the same represented occurrences in each input format.
         # A binary32 result alone loses the part above the binary16 midpoint.

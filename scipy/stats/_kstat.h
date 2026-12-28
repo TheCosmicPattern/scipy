@@ -855,10 +855,11 @@ static inline uint64_t ks_finish_bits(ks_u128 p, uint64_t tail, uint64_t den,
         guard += emin - exponent;
         exponent = emin;
     }
-    uint64_t half = (q >> (guard - 1)) & 1;
-    uint64_t sticky = tail | rem | (q & ((UINT64_C(1) << (guard - 1)) - 1));
-    q >>= guard;
-    q += half && (sticky || (q & 1));
+    /* The retained parity and residual determine the carry. Normalization
+     * bounds the addition within the 64-bit quotient word. */
+    uint64_t bias = ((UINT64_C(1) << (guard - 1)) - 1)
+                    + (((q >> guard) & 1) || rem || tail);
+    q = (q + bias) >> guard;
     /* A carry can produce the first normal or infinity. Exact zero
      * returned earlier. A nonzero value rounding to zero keeps its sign. */
     return sign | (((uint64_t)(exponent + emax - 1) << (precision - 1)) + q);
