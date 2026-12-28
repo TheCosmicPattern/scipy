@@ -856,3 +856,61 @@ class PoissonBinom(Benchmark):
 
     def time_poisson_binom_cdf(self, size_p, batch_shape):
         stats.poisson_binom.cdf(self.k, self.p)
+
+
+class BenchKstat(Benchmark):
+    """Focused 36-cell ASV suite (zero skips) across all kstat/kstatvar orders."""
+
+    param_names = ['case', 'stat']
+    params = [
+        [
+            'f64_100k',
+            'f64_shifted_100k',
+            'f64_axis0_512x256',
+            'f32_100k',
+            'f16_100k',
+            'i64_shifted_100k',
+        ],
+        [
+            'kstat_1',
+            'kstat_2',
+            'kstat_3',
+            'kstat_4',
+            'kstatvar_1',
+            'kstatvar_2',
+        ],
+    ]
+
+    _DISPATCH = {
+        'kstat_1': (False, 1),
+        'kstat_2': (False, 2),
+        'kstat_3': (False, 3),
+        'kstat_4': (False, 4),
+        'kstatvar_1': (True, 1),
+        'kstatvar_2': (True, 2),
+    }
+
+    def setup(self, case, stat):
+        rng = np.random.default_rng(27046)
+        self.axis = None
+        if case == 'f64_100k':
+            self.data = rng.standard_normal(100_000)
+        elif case == 'f64_shifted_100k':
+            self.data = 1e6 + rng.standard_normal(100_000)
+        elif case == 'f64_axis0_512x256':
+            self.data = rng.standard_normal((512, 256))
+            self.axis = 0
+        elif case == 'f32_100k':
+            self.data = rng.standard_normal(100_000).astype(np.float32)
+        elif case == 'f16_100k':
+            self.data = rng.uniform(-2.0, 2.0, 100_000).astype(np.float16)
+        elif case == 'i64_shifted_100k':
+            self.data = (
+                rng.integers(-1000, 1000, 100_000, dtype=np.int64)
+                + np.int64(2**55)
+            )
+        is_var, self.order = self._DISPATCH[stat]
+        self.fn = stats.kstatvar if is_var else stats.kstat
+
+    def time_kstat(self, case, stat):
+        self.fn(self.data, self.order, axis=self.axis)
