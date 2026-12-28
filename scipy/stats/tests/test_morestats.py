@@ -4667,23 +4667,23 @@ if probe_flag:
     def test_peak_retry_uses_observed_block_and_suffix(self, xp):
         # The upper outlier can be inside a completed block; a larger
         # unvisited value, signed zeros and the scalar tail still participate.
-        n = 65539
-        for pos in (16386, 32770, n-2):
-            for sign in (-1., 1.):
-                row = np.ones(n)
-                row[::3] = 0.
-                row[1::6] = -0.
-                row[160] = -8.
-                row[pos] = sign*1024.
-                row[-1] = -sign*2048.
-                ints = row.astype(np.int64)
-                s = int(ints.sum())
-                q = int((ints*ints).sum())
-                want = np.array([float(Fraction(s, n)),
-                                 float(Fraction(n*q-s*s, n*(n-1)))])
-                for data in (row, row[::-1], np.repeat(row, 2)[::2]):
-                    got = np.array([stats.kstat(data, 1), stats.kstat(data, 2)])
-                    assert_equal(got.view('u8'), want.view('u8'))
+        for n in (2049, 4096, 65539):
+            for pos in (n//4+2, n//2+2, n-2):
+                for sign in (-1., 1.):
+                    row = np.ones(n)
+                    row[::3] = 0.
+                    row[1::6] = -0.
+                    row[160] = -8.
+                    row[pos] = sign*1024.
+                    row[-1] = -sign*2048.
+                    ints = row.astype(np.int64)
+                    s = int(ints.sum())
+                    q = int((ints*ints).sum())
+                    want = np.array([float(Fraction(s, n)),
+                                     float(Fraction(n*q-s*s, n*(n-1)))])
+                    for data in (row, row[::-1], np.repeat(row, 2)[::2]):
+                        got = np.array([stats.kstat(data, 1), stats.kstat(data, 2)])
+                        assert_equal(got.view('u8'), want.view('u8'))
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_zero_samples_recover_later_scale(self, xp):
