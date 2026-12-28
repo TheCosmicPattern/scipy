@@ -911,6 +911,18 @@ static inline int ks_round(ks_int a, uint64_t den, int dbits, int scale,
     return 1;
 }
 
+/* Return a target word only when the whole enclosure selects it. */
+static inline int ks_target_interval(ks_int lower, ks_int upper, uint64_t den,
+                                     int dbits, int scale, int bits,
+                                     uint64_t *target)
+{
+    uint64_t lo = ks_round_bits(lower, den, dbits, scale, bits);
+    uint64_t hi = ks_round_bits(upper, den, dbits, scale, bits);
+    if (lo != hi) return 0;
+    *target = lo;
+    return 2;
+}
+
 static inline int ks_mean_round_u128(ks_u128 sum, uint64_t den, int dbits,
                                      int scale, double *out)
 {
@@ -1283,13 +1295,13 @@ static inline int ks_mean_guard8(const uint64_t *buf, int len, uint64_t base,
  * stack scratch. Includes pure-C17 Sterbenz shift for order-2 float64 and a
  * pure-C17 single-field exact float32 mean loop (auto-vectorized on GCC,
  * Clang, and MSVC without SIMD intrinsics). */
-static inline int ks_fields_c17(const uint8_t *row_ptr, ptrdiff_t byte_stride,
-                                int n, int fmt_code, int order, uint64_t den,
-                                int dbits, double *out)
+static inline int ks_fields_c17_result(const uint8_t *row_ptr, ptrdiff_t byte_stride,
+                                       int n, int fmt_code, int order, uint64_t den,
+                                       int dbits, double *out, uint64_t *target)
 {
 #if defined(__FAST_MATH__)
     (void)row_ptr; (void)byte_stride; (void)n; (void)fmt_code;
-    (void)order; (void)den; (void)dbits; (void)out;
+    (void)order; (void)den; (void)dbits; (void)out; (void)target;
     return 0;
 #else
     if (n < order || n >= (1 << 21) || (order != 1 && order != 2)
@@ -1406,9 +1418,16 @@ static inline int ks_fields_c17(const uint8_t *row_ptr, ptrdiff_t byte_stride,
             int64_t chunk_s = (int64_t)(chunk_acc - (uint64_t)len * H_bits);
             total_sum = ks_u128_add(total_sum, ks_u128_from_i64(chunk_s));
         }
-        if (ok_direct && ks_mean_round_u128(total_sum, den, dbits, e - 50, out)) {
-            ks_restore_speculative_fp(prior_fp);
-            return 1;
+        if (ok_direct) {
+            if (target) {
+                *target = ks_mean_narrow_bits(total_sum, den, dbits, e - 50, 32);
+                ks_restore_speculative_fp(prior_fp);
+                return 2;
+            }
+            if (ks_mean_round_u128(total_sum, den, dbits, e - 50, out)) {
+                ks_restore_speculative_fp(prior_fp);
+                return 1;
+            }
         }
         ks_restore_speculative_fp(prior_fp);
     }
@@ -1508,9 +1527,17 @@ retry_c17:
                           b - (uint64_t)n * ks_bits(l));
     if (order == 1) {
         if (tails) {
-            double other;
             ks_u128 two_sum = ks_u128_shl(sum, 1);
             ks_u128 t128 = ks_u128_from64((uint64_t)tails);
+            if (target) {
+                int bits = fmt_code == KS_FMT_F16 ? 16 : 32;
+                int result = ks_target_interval(ks_extend(ks_u128_sub(two_sum, t128)),
+                                                ks_extend(ks_u128_add(two_sum, t128)),
+                                                den, dbits, e - 85, bits, target);
+                ks_restore_speculative_fp(prior_fp);
+                return result;
+            }
+            double other;
             if (ks_round(ks_extend(ks_u128_sub(two_sum, t128)),
                          den, dbits, e - 85, out)
                     && ks_round(ks_extend(ks_u128_add(two_sum, t128)),
@@ -1521,6 +1548,12 @@ retry_c17:
             }
             ks_restore_speculative_fp(prior_fp);
             return 0;
+        }
+        if (target) {
+            *target = ks_mean_narrow_bits(sum, den, dbits, e - 84,
+                                          fmt_code == KS_FMT_F16 ? 16 : 32);
+            ks_restore_speculative_fp(prior_fp);
+            return 2;
         }
         if (ks_round(ks_extend(sum), den, dbits, e - 84, out)) {
             ks_restore_speculative_fp(prior_fp);
@@ -1549,6 +1582,13 @@ retry_c17:
     if (!(lower.x[4] >> 63)) {
         ks_int upper = center;
         ks_addmul(&upper, &bound, 2, 1, 0);
+        if (target) {
+            int bits = fmt_code == KS_FMT_F16 ? 16 : 32;
+            int result = ks_target_interval(lower, upper, den, dbits,
+                                            2 * (e - 84), bits, target);
+            ks_restore_speculative_fp(prior_fp);
+            return result;
+        }
         double other;
         if (ks_round(lower, den, dbits, 2 * (e - 84), out)
                 && ks_round(upper, den, dbits, 2 * (e - 84), &other)
@@ -1560,6 +1600,14 @@ retry_c17:
     ks_restore_speculative_fp(prior_fp);
     return 0;
 #endif
+}
+
+static inline int ks_fields_c17(const uint8_t *row_ptr, ptrdiff_t byte_stride,
+                                int n, int fmt_code, int order, uint64_t den,
+                                int dbits, double *out)
+{
+    return ks_fields_c17_result(row_ptr, byte_stride, n, fmt_code, order,
+                                den, dbits, out, NULL);
 }
 
 /* === 6. Stage 2 support-adaptive, 384-bit final-diff, & SIMD accelerators === */
@@ -2878,9 +2926,9 @@ static inline int ks_fields_narrow_result(const uint8_t *row_ptr, ptrdiff_t byte
     }
     int elem_size = is_f16 ? 2 : 4;
     if (byte_stride != elem_size || (((uintptr_t)row_ptr & (uintptr_t)(elem_size - 1)) != 0)) {
-        return ks_fields_c17(row_ptr, byte_stride, n,
-                             is_f16 ? KS_FMT_F16 : KS_FMT_F32,
-                             order, den, dbits, out);
+        return ks_fields_c17_result(row_ptr, byte_stride, n,
+                                    is_f16 ? KS_FMT_F16 : KS_FMT_F32,
+                                    order, den, dbits, out, target);
     }
 #ifdef KS_HAVE_FIELDS
     int prior_fp = ks_enter_speculative_fp();
@@ -3088,17 +3136,11 @@ retry_narrow:
         if (tails) {
             if (target) {
                 int bits = is_f16 ? 16 : 32;
-                uint64_t lower = ks_round_bits(ks_extend(2 * sum - tails),
-                                                den, dbits, e - 85, bits);
-                uint64_t upper = ks_round_bits(ks_extend(2 * sum + tails),
-                                                den, dbits, e - 85, bits);
-                if (lower == upper) {
-                    *target = lower;
-                    ks_restore_speculative_fp(prior_fp);
-                    return 2;
-                }
+                int result = ks_target_interval(ks_extend(2 * sum - tails),
+                                                ks_extend(2 * sum + tails),
+                                                den, dbits, e - 85, bits, target);
                 ks_restore_speculative_fp(prior_fp);
-                return 0;
+                return result;
             }
             double other;
             if (ks_round(ks_extend(2 * sum - tails), den, dbits, e - 85, out)
@@ -3142,15 +3184,10 @@ retry_narrow:
         ks_addmul(&upper, &bound, 2, 1, 0);
         if (target) {
             int bits = is_f16 ? 16 : 32;
-            uint64_t lo = ks_round_bits(lower, den, dbits, 2 * (e - 84), bits);
-            uint64_t hi = ks_round_bits(upper, den, dbits, 2 * (e - 84), bits);
-            if (lo == hi) {
-                *target = lo;
-                ks_restore_speculative_fp(prior_fp);
-                return 2;
-            }
+            int result = ks_target_interval(lower, upper, den, dbits,
+                                            2 * (e - 84), bits, target);
             ks_restore_speculative_fp(prior_fp);
-            return 0;
+            return result;
         }
         double other;
         if (ks_round(lower, den, dbits, 2 * (e - 84), out)
@@ -3163,9 +3200,9 @@ retry_narrow:
     ks_restore_speculative_fp(prior_fp);
     return 0;
 #else
-    return ks_fields_c17(row_ptr, byte_stride, n,
-                         is_f16 ? KS_FMT_F16 : KS_FMT_F32,
-                         order, den, dbits, out);
+    return ks_fields_c17_result(row_ptr, byte_stride, n,
+                                is_f16 ? KS_FMT_F16 : KS_FMT_F32,
+                                order, den, dbits, out, target);
 #endif
 }
 
@@ -4663,8 +4700,9 @@ static inline int ks_fields_narrow_result(const uint8_t *row_ptr, ptrdiff_t byte
                                           int is_f16, int n, int order, uint64_t den,
                                           int dbits, double *out, uint64_t *target)
 {
-    (void)target;
-    return ks_fields_narrow(row_ptr, byte_stride, is_f16, n, order, den, dbits, out);
+    return ks_fields_c17_result(row_ptr, byte_stride, n,
+                                is_f16 ? KS_FMT_F16 : KS_FMT_F32,
+                                order, den, dbits, out, target);
 }
 #endif
 
