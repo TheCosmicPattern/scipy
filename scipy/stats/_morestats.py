@@ -32,6 +32,7 @@ from scipy._lib._array_api import (
 )
 
 from ._ansari_swilk_statistics import gscale
+from ._kstat import _kstat
 from . import _stats_py, _wilcoxon
 from ._stats_py import (_get_pvalue, SignificanceResult, _SimpleExponential,
                         _SimpleNormal, _SimpleChi2, _SimpleF, _demean)
@@ -233,6 +234,130 @@ def mvsdist(data):
     return mdist, vdist, sdist
 
 
+def _scaled_kstat(data, order, axis, variance, xp):
+    # Approximate Array API fallback for real floating backends (non-NumPy,
+    # non-masked). For order == 1, a static 3-band exponent partition prevents
+    # extreme sub-scale entries (e.g. [2^1000, -2^1000, 2^-1000]) from
+    # underflowing relative to the peak. Use a common power-of-two scale
+    # for the other orders. Keep the count in the differences until output.
+    bits = xp.finfo(data.dtype).bits
+    if bits == 16 and hasattr(xp, 'float32'):
+        # Every binary16 value embeds losslessly in binary32; evaluating in
+        # float32 prevents both intermediate sum saturation (> 65504)
+        # and large-N divisor overflow before casting back to float16.
+        orig_dt = data.dtype
+        res32 = _scaled_kstat(xp.astype(data, xp.float32), order, axis,
+                              variance, xp)
+        return xp.astype(res32, orig_dt)
+    limit = 15 if bits == 16 else (127 if bits == 32 else 1023)
+    dev = xp_device(data)
+    two = xp.asarray(2.0, dtype=data.dtype, device=dev)
+    n = int(data.shape[axis])
+    shift = (n - 1).bit_length()
+    q = float(1 << shift)
+    weight = n / q
+    # Budget bits for n leading terms of either sign. At order three
+    # leave room for products before adding the residual terms.
+    precision = {16: 11, 32: 24, 64: 53}[bits]
+    grid = 2.**(((precision - shift) // 3 - 1) if order == 3
+                else precision - shift - 2)
+
+    def split(y):
+        high = xp.round(y * grid) / grid
+        return high, y - high
+
+    def total(y):
+        return xp.sum(y, axis=axis, keepdims=True, dtype=data.dtype)
+
+    if order == 1:
+        def band_sum(band):
+            pk = xp.max(xp.abs(band), axis=axis, keepdims=True)
+            pk = xp.where(xp.logical_and(pk > 0, xp.isfinite(pk)),
+                          pk, xp.ones_like(pk))
+            ex = xp.clip(xp.floor(xp.log2(pk)), -float(limit - 1), float(limit))
+            sc = two ** ex
+            yb = band / sc
+            finite = xp.isfinite(yb)
+            high, low = split(xp.where(finite, yb, xp.zeros_like(yb)))
+            high = xp.where(finite, high, yb)
+            return total(high), total(low), sc
+
+        hi_t, lo_t = ((2.0**5, 2.0**-7) if bits == 16
+                      else ((2.0**42, 2.0**-42) if bits == 32
+                            else (2.0**340, 2.0**-340)))
+        ad = xp.abs(data)
+        zero = xp.zeros_like(data)
+        in_hi = xp.logical_or(ad >= hi_t, xp.logical_not(xp.isfinite(data)))
+        in_lo = ad < lo_t
+        in_mid = xp.logical_and(xp.logical_not(in_hi), xp.logical_not(in_lo))
+        bands = [band_sum(xp.where(mask, data, zero))
+                 for mask in (in_hi, in_mid, in_lo)]
+        # Divide only at output. Combining the two sums first can lose
+        # one bit even in a constant row of five maximum finite values.
+        result = sum((a / float(n) + b / float(n)) * scale
+                     for a, b, scale in bands)
+        return xp.squeeze(result, axis=axis)
+
+    lower = xp.min(data, axis=axis, keepdims=True)
+    upper = xp.max(data, axis=axis, keepdims=True)
+    peak = xp.maximum(-lower, upper)
+    peak = xp.where(xp.logical_and(peak > 0, xp.isfinite(peak)),
+                    peak, xp.ones_like(peak))
+    exponent = xp.clip(xp.floor(xp.log2(peak)), -float(limit - 1), float(limit))
+    scale = two ** exponent
+    # Translate tight rows exactly (Sterbenz). For wider rows keep zero
+    # so that a large endpoint cannot swallow a small observation.
+    tight = xp.logical_or(lower >= peak * 0.5, upper <= -peak * 0.5)
+    origin = xp.where(tight, lower, xp.zeros_like(lower))
+    high, low = split((data - origin) / scale)
+    # Each difference is (n*y_i - sum(y))/q, split before cancellation.
+    a = weight * high - total(high) / q
+    b = weight * low - total(low) / q
+    if order == 3:
+        result = total(a*a*a) + total(b * (3.0*a*a + b * (3.0*a + b)))
+        pref = n / ((n - 1) * (n - 2))
+    else:
+        za = a + b
+        v = za - a
+        ea = (a - (za - v)) + (b - v)
+        z2 = za**2
+        qe = ea * (2.0 * za + ea)
+        second = total(z2) + total(qe)
+        if order == 2:
+            pref = 1.0 / ((n if variance else 1) * (n - 1))
+            result = second
+        else:
+            # Sum squared departures without a rounded second moment.
+            diff = (weight * z2 - second / q) + weight * qe
+            spread = total(diff**2)
+            correction = (second / q)**2
+            if variance:
+                result = spread - (2.0*n*(n-2)/(n-1)**2) * correction
+                pref = 1.0 / ((n - 2) * (n - 3))
+            else:
+                result = spread - (2.0*n*(n-2)/(n+1)) * correction
+                pref = n * (n + 1) / ((n - 1) * (n - 2) * (n - 3))
+            pref /= weight**2
+
+    pref_m, pref_e = math.frexp(pref / weight**order)
+    result = xp.squeeze(result, axis=axis) * pref_m
+    rem_exp = order * xp.squeeze(exponent, axis=axis) + float(pref_e)
+    fmin, fmax = -float(limit - 1), float(limit)
+    for _ in range(order + 1):
+        step_e = xp.clip(rem_exp, fmin, fmax)
+        result = result * (two ** step_e)
+        rem_exp = rem_exp - step_e
+    return result
+
+
+def _use_scaled_kstat(data, order, axis, xp):
+    if (is_marray(xp) or is_numpy(xp) or isinstance(axis, tuple)
+            or data.shape[axis] < order):
+        return False
+    return (xp.isdtype(data.dtype, 'real floating')
+            and xp.finfo(data.dtype).bits in (16, 32, 64))
+
+
 @xp_capabilities(marray=True)
 @_axis_nan_policy_factory(
     lambda x: x, result_to_tuple=lambda x, _: (x,), n_outputs=1, default_axis=None
@@ -314,13 +439,21 @@ def kstat(data, n=2, *, axis=None):
     i=8: m=-2.88e-06 k=-2.88e-06, (m-k)=8.63e-13
     """
     xp = array_namespace(data)
-    data = xp_promote(data, force_floating=True, xp=xp)
     if n > 4 or n < 1:
         raise ValueError("k-statistics only supported for 1<=n<=4")
     n = int(n)
+    # Accumulate before integer promotion or floating-point centering.
+    if is_numpy(xp):
+        result = _kstat(data, n, axis)
+        if result is not None:
+            return result
+    data = xp_promote(data, force_floating=True, xp=xp)
     if axis is None:
         data = xp.reshape(data, (-1,))
         axis = 0
+
+    if _use_scaled_kstat(data, n, axis, xp):
+        return _scaled_kstat(data, n, axis, False, xp)
 
     N = _count_nonmasked(data, axis, xp=xp)
 
@@ -383,6 +516,11 @@ def kstatvar(data, n=2, *, axis=None):
         \mathrm{var}(k_1) &= \frac{k_2}{n}, \\
         \mathrm{var}(k_2) &= \frac{2k_2^2n + (n-1)k_4}{n(n + 1)}.
 
+    The second estimate can be negative. For a nonconstant sample of size
+    :math:`n \ge 4` with central moments :math:`m_j`, its sign is the sign
+    of :math:`(n-1)^2 m_4 - (n^2-3)m_2^2`. For instance, the estimate
+    for [-1, -1, 1, 1] is :math:`-8/9`.
+
     References
     ----------
     .. [1] http://mathworld.wolfram.com/k-Statistic.html
@@ -408,20 +546,29 @@ def kstatvar(data, n=2, *, axis=None):
     n=1000000 : kvar=9.99e-07
     """
     xp = array_namespace(data)
-    data = xp.asarray(data)
+    if n not in (1, 2):
+        raise ValueError("Only n=1 or n=2 supported.")
+    n_int = int(n)
+    # Invoke _kstat before xp.asarray / xp.reshape so NumPy arrays avoid
+    # unnecessary float conversion or non-contiguous flatten copies.
+    if is_numpy(xp):
+        result = _kstat(data, 2 * n_int, axis, variance=True)
+        if result is not None:
+            return result
+    data = xp_promote(data, force_floating=True, xp=xp)
     if axis is None:
         data = xp.reshape(data, (-1,))
         axis = 0
+    if _use_scaled_kstat(data, 2 * n_int, axis, xp):
+        return _scaled_kstat(data, 2 * n_int, axis, True, xp)
     N = _count_nonmasked(data, axis, xp=xp)
 
     if n == 1:
         return kstat(data, n=2, axis=axis, _no_deco=True) * 1.0/N
-    elif n == 2:
+    else:
         k2 = kstat(data, n=2, axis=axis, _no_deco=True)
         k4 = kstat(data, n=4, axis=axis, _no_deco=True)
         return (2*N*k2**2 + (N-1)*k4) / (N*(N+1))
-    else:
-        raise ValueError("Only n=1 or n=2 supported.")
 
 
 def _calc_uniform_order_statistic_medians(n):

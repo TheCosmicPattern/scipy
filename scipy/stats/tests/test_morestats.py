@@ -2,8 +2,10 @@
 #
 # Further enhancements and tests added by numerous SciPy developers.
 #
+import subprocess
 import sys
 import warnings
+from fractions import Fraction
 from functools import partial
 
 import numpy as np
@@ -2326,8 +2328,77 @@ x_kstat = [16.34, 10.76, 11.84, 13.55, 15.85, 18.20, 7.51, 10.22, 12.52, 14.68,
            12.10, 15.02, 16.83, 16.98, 19.92, 9.47, 11.68, 13.41, 15.35, 19.11]
 
 
+def _exact_kstat_ref(arr):
+    """Independent exact-Fraction oracle returning (k1, k2, k3, k4, v1, v2)."""
+    xs = [Fraction(int(v)) if isinstance(v, (bool, int, np.bool_, np.integer))
+          else Fraction(float(v)) for v in np.asarray(arr).tolist()]
+    n = len(xs)
+    mu = sum(xs) / n
+    s2 = sum((v - mu) ** 2 for v in xs)
+    k2 = s2 / (n - 1) if n >= 2 else None
+    v1 = k2 / n if n >= 2 else None
+    k3 = (n * sum((v - mu) ** 3 for v in xs) / ((n - 1) * (n - 2))
+          if n >= 3 else None)
+    if n >= 4:
+        s4 = sum((v - mu) ** 4 for v in xs)
+        k4 = (n * (n + 1) * s4 - 3 * (n - 1) * s2 ** 2) / (
+            (n - 1) * (n - 2) * (n - 3)
+        )
+        v2 = (2 * n * k2 ** 2 + (n - 1) * k4) / (n * (n + 1))
+    else:
+        k4 = v2 = None
+    return mu, k2, k3, k4, v1, v2
+
+
+def _rn_even_bits(q, p, emin, emax):
+    """Independent pure-Python IEEE-754 RN-even bit encoder for (p, emin, emax)."""
+    fbits = p - 1
+    exp_max = 2 * emax + 1
+    sign_shift = exp_max.bit_length() + fbits
+    if q == 0:
+        return 0
+    neg = q < 0
+    num = -q.numerator if neg else q.numerator
+    den = q.denominator
+    e = num.bit_length() - den.bit_length()
+    if (e >= 0 and num < (den << e)) or (e < 0 and (num << (-e)) < den):
+        e -= 1
+    sb = (1 << sign_shift) if neg else 0
+    if e > emax:
+        return sb | (exp_max << fbits)
+    if e < emin - p:
+        return sb
+    ue = max(e, emin) - fbits
+    sn, sd = (num, den << ue) if ue >= 0 else (num << (-ue), den)
+    m, rem = divmod(sn, sd)
+    if (rem << 1) > sd or ((rem << 1) == sd and (m & 1)):
+        m += 1
+    if m == 0:
+        return sb
+    ve = ue
+    while m >= (1 << p):
+        m >>= 1
+        ve += 1
+    if ve > emax - fbits:
+        return sb | (exp_max << fbits)
+    eb = 0 if (ve == emin - fbits and m < (1 << fbits)) else ve + fbits + emax
+    frac = m if eb == 0 else (m & ((1 << fbits) - 1))
+    return sb | (eb << fbits) | frac
+
+
 @make_xp_test_case(stats.kstat)
 class TestKstat:
+    @skip_xp_backends(np_only=True, reason="binary64 endpoint rounding")
+    def test_exact_mean_rounding_edges(self, xp):
+        t = np.finfo(np.float64).smallest_subnormal
+        # Half a step on either side of the transition into normal values.
+        for k in [0, 1, 2, 2**52-2, 2**52-1, 2**52]:
+            for sign in (-1, 1):
+                row = sign * np.array([k*t, (k+1)*t])
+                ref = float(Fraction(float(t))*sign*Fraction(2*k+1, 2))
+                assert float(stats.kstat(row, 1)).hex() == ref.hex()
+        assert float(stats.kstat(np.array([-t, t]), 1)).hex() == 0.0.hex()
+
     def test_moments_normal_distribution(self, xp):
         rng = np.random.RandomState(32149)
         data = xp.asarray(rng.randn(12345), dtype=xp.float64)
@@ -2387,9 +2458,578 @@ class TestKstat:
         x = xp.asarray([0., 1., 2., 4., 9.], dtype=xp.float64) + 1e15
         xp_assert_close(stats.kstat(x, n), xp.asarray(ref, dtype=xp.float64))
 
+    @skip_xp_backends(np_only=True, reason="NumPy integer and binary64 limits")
+    def test_exact_mean(self, xp):
+        info = np.iinfo(np.int64)
+        x = np.array([info.min, info.max], dtype=np.int64)
+        assert_equal(stats.kstat(x, n=1), -0.5)
+        high = np.finfo(np.float64).max
+        assert_equal(stats.kstat(np.array([high, high]), n=1), high)
+
+    @skip_xp_backends(np_only=True, reason="exact NumPy integer reduction")
+    def test_one_count_before_conversion(self, xp):
+        # Connects gh-27002 (integer overflow) and gh-27022 (shifted cancellation):
+        # premature float64 promotion collapses all three adjacent-pair samples.
+        a = np.array([0, 1], dtype=np.int64)
+        b = a + np.int64(2**53)
+        c = np.array([2**64 - 2, 2**64 - 1], dtype=np.uint64)
+        for sample in (a, b, c):
+            assert_equal(stats.kstat(sample, n=2), 0.5)
+            assert_equal(stats.kstatvar(sample, n=1), 0.25)
+        x = np.array([[2**53, 2**53], [2**53, 2**53 + 1]], dtype=np.int64)
+        assert_equal(stats.kstat(x, n=2, axis=1), [0., 0.5])
+        u4 = np.array([2**64 - 4, 2**64 - 3, 2**64 - 2, 2**64 - 1], dtype=np.uint64)
+        assert_equal(stats.kstat(u4, n=2), 5 / 3)
+        assert_equal(stats.kstat(u4, n=3), 0.0)
+        assert_equal(stats.kstat(u4, n=4), -10 / 3)
+        assert_equal(stats.kstatvar(u4, n=1), 5 / 12)
+        assert_equal(stats.kstatvar(u4, n=2), 11 / 18)
+
+    @skip_xp_backends(np_only=True, reason="binary64 rounding after cancellation")
+    @pytest.mark.parametrize("x, expected", [
+        ([-1., 1., 0., 2.**-60], -2.**-60),
+        ([2.**18, 1., -2.**18, -1.], 0.),
+        (2.**20 + np.array([2.**18, 1., -2.**18, -1.]), 0.),
+    ])
+    def test_third_cancellation(self, x, expected, xp):
+        # gh-27022, two cases from lesshaste. The first has k3 = -t + t**3/4.
+        x = np.asarray(x)
+        assert_equal(stats.kstat(x, n=3), expected)
+        assert_equal(stats.kstat(x[::-1], n=3), expected)
+
+    @skip_xp_backends(np_only=True, reason="NumPy bin alignment")
+    def test_exact_block_merge(self, xp):
+        x = np.ones(65537)
+        x[-1] = 2.**40
+        t = 2**40 - 1
+        for n in (2, 3):
+            assert_equal(stats.kstat(x, n), t**n / x.size)
+            assert_equal(stats.kstat(x[::-1], n), t**n / x.size)
+
+    @skip_xp_backends(np_only=True, reason="binary64 subnormal outputs")
+    def test_underflow(self, xp):
+        assert_equal(stats.kstat(np.array([0., 2.**-536])), 2.**-1073)
+
+    @skip_xp_backends(np_only=True, reason="full binary64 exponent range")
+    def test_constant_max(self, xp):
+        for n in (4, 5, 7, 129):
+            x = np.full(n, np.finfo(np.float64).max)
+            assert_equal(stats.kstat(x, 4), 0.)
+            x[-1] = 0.
+            assert_equal(stats.kstat(x, 1), int(np.finfo(float).max)*(n-1)/n)
+
+    @skip_xp_backends(np_only=True, reason="binary32 midpoint direction")
+    def test_single_round(self, xp):
+        x = np.array([[4., 2.**-22, 0., t] for t in (-2.**-80, 0., 2.**-80)],
+                     dtype=np.float32)
+        expected = np.array([1., 1., 1. + 2.**-23], dtype=np.float32)
+        for sign in (-1, 1):
+            y = stats.kstat(sign*x, 1, axis=1)
+            assert y.dtype == np.float32
+            assert_equal(y, sign*expected)
+        x = np.array([2.**120, -2.**120, 2.**-100], dtype=np.float32)
+        assert_equal(stats.kstat(x, 1), np.float32(2.**-100 / 3))
+        t = np.float32(2.**-149)
+        assert_equal(stats.kstat(np.array([0., t], dtype=np.float32), 1), 0.)
+        assert_equal(stats.kstat(np.array([t, 2*t], dtype=np.float32), 1), 2*t)
+
+    @skip_xp_backends(np_only=True, reason="exact NumPy bool and binary16 rounding")
+    def test_bool_and_float16_exact(self, xp):
+        b = np.array([True, False, True, True, False, False, True, False] * 30)
+        v2_ref = _exact_kstat_ref(b)[5]
+        got_b = stats.kstatvar(b, 2)
+        assert got_b.dtype == np.float64
+        assert int(got_b.view(np.uint64)) == _rn_even_bits(v2_ref, 53, -1022, 1023)
+
+        # Finite float16 fourth cumulant / variance checked against independent
+        # pure-Python _rn_even_bits (no private Cython encoder hook).
+        f16 = np.array([1., 2., 3., 10., -5., 0.5, 0.25, 7.], dtype=np.float16)
+        _, _, _, k4, _, v2 = _exact_kstat_ref(f16)
+        for got, exact_q in [(stats.kstat(f16, 4), k4),
+                             (stats.kstatvar(f16, 2), v2)]:
+            assert got.dtype == np.float16
+            assert int(got.view(np.uint16)) == _rn_even_bits(exact_q, 11, -14, 15)
+
+        rows = np.array([[4., 2.**-9, 0., r]
+                         for r in (-2.**-24, 0., 2.**-24)], dtype=np.float16)
+        exp = np.array([1., 1., 1. + 2.**-10], dtype=np.float16)
+        for sign in (-1, 1):
+            y = stats.kstat(sign * rows, 1, axis=1)
+            assert y.dtype == np.float16
+            assert_equal(y, sign * exp)
+        h = np.float16(2.**-24)
+        assert_equal(stats.kstat(np.array([0., h], dtype=np.float16), 1), 0.)
+        assert_equal(stats.kstat(np.array([h, 2*h], dtype=np.float16), 1), 2*h)
+        ov = np.array([-508., -60., -20., -4., 0., 4., 20., 60., 508.],
+                      dtype=np.float16)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            assert_equal(stats.kstat(ov, 2), np.float16(np.inf))
+        ov[3] = -4. + 2.**-8
+        ov[5] = 4. - 2.**-8
+        assert_equal(stats.kstat(ov, 2), np.float16(65504.))
+
+    @skip_xp_backends(np_only=True, reason="direct _scaled_kstat warning & large-N f16")
+    def test_scaled_kstat_nonfinite_and_float16_large_n(self, xp):
+        from scipy.stats._morestats import _scaled_kstat
+
+        for dt in (np.float16, np.float32, np.float64):
+            for inf_val in (np.inf, -np.inf):
+                arr = xp.asarray([inf_val, 1.0, 2.0, 3.0], dtype=getattr(xp, dt.__name__))
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", RuntimeWarning)
+                    got = _scaled_kstat(arr, 1, 0, False, xp)
+                assert got.dtype == arr.dtype
+                assert_equal(np.asarray(got), dt(inf_val))
+
+        # N = 70_000 exceeds float16 max (65504): dividing directly by (n - 1)
+        # or summing in float16 overflows, whereas float32 evaluation + frexp
+        # prefactor splitting preserves finite nonzero accuracy across orders.
+        base = np.array([-2.0, -0.25, 0.25, 0.5, 0.5, 0.75, 1.5], dtype=np.float16)
+        big_f16 = xp.asarray(np.tile(base, 10_000), dtype=xp.float16)
+        big_f64 = xp.asarray(np.tile(base.astype(np.float64), 10_000), dtype=xp.float64)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for order, var, rtol in [
+                (1, False, 5e-3), (2, False, 5e-3), (3, False, 2e-2),
+                (4, False, 2e-2), (2, True, 5e-3), (4, True, 2e-2),
+            ]:
+                got = _scaled_kstat(big_f16, order, 0, var, xp)
+                ref = _scaled_kstat(big_f64, order, 0, var, xp)
+                assert got.dtype == xp.float16
+                assert np.isfinite(float(got)) and float(got) != 0.0
+                assert_allclose(float(got), float(ref), rtol=rtol)
+
+    @skip_xp_backends(np_only=True, reason="C17 order-1/2 parity against Fraction oracle")
+    def test_c17_order12_matches_exact_oracle(self, xp):
+        rng = np.random.default_rng(27051)
+        fmt_spec = {
+            np.float16: (11, -14, 15, np.uint16),
+            np.float32: (24, -126, 127, np.uint32),
+            np.float64: (53, -1022, 1023, np.uint64),
+        }
+        samples = [
+            rng.standard_normal(32),
+            1e6 + rng.standard_normal(257),
+            (1e6 + rng.standard_normal(514))[::2],
+            rng.standard_normal(513),
+            rng.standard_normal(1026)[::2],
+            rng.standard_normal(32).astype(np.float32),
+            rng.standard_normal(513).astype(np.float32),
+            rng.standard_normal(1026).astype(np.float32)[::2],
+            rng.uniform(-2.0, 2.0, 65).astype(np.float16),
+        ]
+        for arr in samples:
+            p, emin, emax, ut = fmt_spec[arr.dtype.type]
+            k1, k2, _, _, v1, _ = _exact_kstat_ref(arr)
+            for got, q in [(stats.kstat(arr, 1), k1),
+                           (stats.kstat(arr, 2), k2),
+                           (stats.kstatvar(arr, 1), v1)]:
+                assert got.dtype == arr.dtype
+                assert int(got.view(ut)) == _rn_even_bits(q, p, emin, emax)
+
+        mat = rng.standard_normal((8, 32))
+        got_m1 = stats.kstat(mat, 1, axis=1)
+        got_m2 = stats.kstat(mat, 2, axis=1)
+        for r in range(8):
+            k1, k2, _, _, _, _ = _exact_kstat_ref(mat[r])
+            assert int(got_m1[r].view(np.uint64)) == _rn_even_bits(k1, 53, -1022, 1023)
+            assert int(got_m2[r].view(np.uint64)) == _rn_even_bits(k2, 53, -1022, 1023)
+
+    def test_mixed_band_array_api(self, xp):
+        # The small terms can lie between opposite large terms. The
+        # count need not be a power of two. Check both placements.
+        for exp, size in ((50, 23), (100, 4), (250, 7)):
+            vals = [2.**exp, 1., 2.] + [0.]*(size-4) + [-2.**exp]
+            mu, _, k3, *_ = _exact_kstat_ref(vals)
+            for row in (vals, vals[::-1]):
+                arr = xp.asarray(row, dtype=xp.float64)
+                for j, ref in ((1, mu), (3, k3)):
+                    xp_assert_close(stats.kstat(arr, j),
+                                    xp.asarray(float(ref), dtype=xp.float64),
+                                    rtol=1e-12)
+        high = xp.finfo(xp.float64).max
+        arr = xp.full((5,), high, dtype=xp.float64)
+        xp_assert_close(stats.kstat(arr, 1), xp.asarray(high, dtype=xp.float64),
+                        rtol=0, atol=0)
+        for exp in (100, 250):
+            vals = [2.0**exp, -2.0**exp, 1.0, 2.0]
+            mu, k2, k3, k4, _, v2 = _exact_kstat_ref(vals)
+            arr = xp.asarray(vals, dtype=xp.float64)
+            for j, ref in [(1, mu), (2, k2), (3, k3), (4, k4)]:
+                xp_assert_close(
+                    stats.kstat(arr, j),
+                    xp.asarray(float(ref), dtype=xp.float64),
+                    rtol=1e-12,
+                )
+            xp_assert_close(
+                stats.kstatvar(arr, 2),
+                xp.asarray(float(v2), dtype=xp.float64),
+                rtol=1e-12,
+            )
+        mb = xp.asarray([2.0**1000, -2.0**1000, 2.0**-1000], dtype=xp.float64)
+        xp_assert_close(
+            stats.kstat(mb, 1),
+            xp.asarray(2.0**-1000 / 3.0, dtype=xp.float64),
+            rtol=1e-14,
+        )
+
+    @skip_xp_backends(np_only=True, reason="subprocess C17 <fenv.h> rounding & flags")
+    def test_directed_rounding_and_sticky_fp_flags_subprocess(self, xp):
+        script = """
+import ctypes, ctypes.util, sys, warnings
+import numpy as np
+from scipy import stats
+
+lib_name = 'ucrtbase' if sys.platform == 'win32' else ctypes.util.find_library('m')
+lib = ctypes.CDLL(lib_name) if lib_name else ctypes.CDLL(None)
+for sym in ('fegetround', 'fesetround', 'fetestexcept', 'feclearexcept', 'feraiseexcept'):
+    if not hasattr(lib, sym):
+        lib = ctypes.CDLL(None)
+        break
+if not all(hasattr(lib, s) for s in ('fegetround', 'fesetround', 'fetestexcept',
+                                     'feclearexcept', 'feraiseexcept')):
+    sys.exit(0)
+
+rows = [
+    np.array([4., 2.**-22, 0., 2.**-80], dtype=np.float32),
+    np.array([0., 2.**-149, 2.**-148, 0., 2.**-149], dtype=np.float32),
+    np.array([4., 2.**-9, 0., 2.**-24], dtype=np.float16),
+    1e6 + np.linspace(0., 100., 257),
+]
+refs = [[stats.kstat(r, j) for j in (1, 2, 3, 4)] + [stats.kstatvar(r, 2)] for r in rows]
+orig = lib.fegetround()
+try:
+    for cand in (0, 0x400, 0x800, 0xc00, 1, 2, 3):
+        if cand != orig and lib.fesetround(cand) == 0 and lib.fegetround() == cand:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', RuntimeWarning)
+                for r, ref in zip(rows, refs):
+                    got = [stats.kstat(r, j) for j in (1, 2, 3, 4)] + [stats.kstatvar(r, 2)]
+                    for g, e in zip(got, ref):
+                        assert g.dtype == e.dtype and g.tobytes() == e.tobytes()
+finally:
+    lib.fesetround(orig)
+
+probe_flag = 0
+for bit in (0x08, 0x04, 0x01):
+    lib.feclearexcept(0x3f)
+    if lib.feraiseexcept(bit) == 0 and (lib.fetestexcept(bit) & bit) == bit:
+        probe_flag = bit
+        break
+lib.feclearexcept(0x3f)
+if probe_flag:
+    from scipy.stats._kstat import _kstat
+    reject_row = np.zeros(259, dtype=np.float64)
+    reject_row[0], reject_row[1], reject_row[-1] = 1.0, -1.0, 2.0**-100
+    acc_row = 1e6 + np.linspace(0., 10., 64)
+    # Call _kstat directly because NumPy ufuncs (such as _contains_nan's isnan)
+    # reset sticky FP flags via PyUFunc_clearfperr().
+    lib.feraiseexcept(probe_flag)
+    _ = _kstat(reject_row, 1, -1, False)
+    _ = _kstat(acc_row, 2, -1, False)
+    assert (lib.fetestexcept(probe_flag) & probe_flag) == probe_flag
+    lib.feclearexcept(0x3f)
+    _ = _kstat(reject_row, 1, -1, False)
+    assert (lib.fetestexcept(probe_flag) & probe_flag) == 0
+"""
+        subprocess.run([sys.executable, "-c", script], check=True)
+
+    @skip_xp_backends(np_only=True, reason="exhaustive miniature-float oracle check")
+    def test_ratio_bits_miniature_float_exhaustive(self, xp):
+        p, emin, emax = 3, -2, 3
+        pos_grid = []
+        for bits in range(1, 0x1c):
+            exp = (bits >> 2) & 0x7
+            frac = bits & 0x3
+            val = (Fraction(frac, 1 << 4) if exp == 0
+                   else Fraction(4 + frac, 4) * Fraction(2) ** (exp - 3))
+            pos_grid.append((bits, val))
+        assert _rn_even_bits(Fraction(0), p, emin, emax) == 0
+        all_pts = [(0, Fraction(0))] + pos_grid + [(0x1c, Fraction(16))]
+        eps = Fraction(1, 1 << 10)
+        for idx in range(len(all_pts) - 1):
+            b0, v0 = all_pts[idx]
+            b1, v1 = all_pts[idx + 1]
+            mid = (v0 + v1) / 2
+            tie_bits = b0 if (b0 & 1) == 0 else b1
+            for q, exp_b in [(v0, b0), (mid - eps, b0), (mid, tie_bits),
+                             (mid + eps, b1), (v1, b1)]:
+                if q == 0:
+                    continue
+                for neg in (0, 1):
+                    qs = -q if neg else q
+                    assert _rn_even_bits(qs, p, emin, emax) == ((neg << 5) | exp_b)
+
+    @skip_xp_backends(np_only=True, reason="distinct NumPy scalar types")
+    def test_longdouble_dispatch(self, xp):
+        x = np.arange(5, dtype=np.longdouble)
+        for f in (stats.kstat, stats.kstatvar):
+            assert f(x, 1).dtype.type is np.longdouble
+
+    @pytest.mark.parametrize("dtype, order, variance, exponent", [
+        ("float64", 1, True, 513), ("float64", 2, True, 254),
+        ("float64", 3, False, 342), ("float64", 4, False, 257),
+        ("float32", 1, True, 64), ("float32", 2, True, 31),
+        ("float32", 3, False, 44)])
+    def test_finite_after_scaling(self, dtype, order, variance, exponent, xp):
+        t = 2**exponent
+        if not variance:
+            data = [0]*9999 + [t]
+            expected = t**order / len(data)
+        elif order == 1:
+            data = [-t, t]*500
+            expected = t**2 / (len(data)-1)
+        else:
+            data = [0, t, 2*t, 4*t, 8*t]*200
+            n = len(data)
+            s2, s4 = [sum((v-3*t)**j for v in data) for j in (2, 4)]
+            k2 = Fraction(s2, n-1)
+            k4 = Fraction(n*(n+1)*s4-3*(n-1)*s2**2, (n-1)*(n-2)*(n-3))
+            expected = float((2*n*k2**2+(n-1)*k4)/(n*(n+1)))
+        dt = getattr(xp, dtype)
+        x = xp.asarray([float(v) for v in data], dtype=dt)
+        f = stats.kstatvar if variance else stats.kstat
+        xp_assert_close(f(x, order), xp.asarray(expected, dtype=dt),
+                        rtol=32*xp.finfo(dt).eps)
+
+    @skip_xp_backends(np_only=True, reason="NumPy bin alignment")
+    def test_zero_blocks_retain_count(self, xp):
+        x = np.zeros(3*65536)
+        x[-1] = 2.**200
+        assert_equal(stats.kstat(x, 4), 2.**800 / x.size)
+        assert_equal(stats.kstat(x[::-1], 4), 2.**800 / x.size)
+        x[0], x[-1] = -1e300, 1e300
+        assert_equal(stats.kstat(x, 3), 0.)
+        x[0], x[1], x[2], x[3], x[-1] = 1., 2., 3., 4., 2.**220
+        n, t = x.size, 2**220
+        a, b, c, h = (1 + 2**j + 3**j + 4**j + t**j for j in range(1, 5))
+        d = n*b - a*a
+        f = n**3*h - 4*n*n*a*c + 6*n*a*a*b - 3*a**4
+        den = n*n*(n-1)*(n-2)*(n-3)
+        assert_equal(stats.kstat(x, 1), a/n)
+        assert_equal(stats.kstat(x, 4), ((n+1)*f - 3*(n-1)*d*d)/den)
+        assert_equal(stats.kstatvar(x, 2),
+                     ((n-1)**2*f - (n*n-3)*d*d)/(den*n*(n-1)))
+
+    @skip_xp_backends(np_only=True, reason="NumPy warning categories")
+    @pytest.mark.parametrize("size", [4, 5])
+    def test_nonfinite(self, size, xp):
+        x = np.full(size, -0.)
+        assert not np.signbit(stats.kstat(x, 1))
+        for f, j in [(stats.kstat, n) for n in range(1, 5)] + [
+                (stats.kstatvar, 1), (stats.kstatvar, 2)]:
+            x[0] = np.nan
+            assert np.isnan(f(x, j))
+            for value in (np.inf, -np.inf):
+                x[0] = value
+                if f is stats.kstat and j == 1:
+                    assert_equal(f(x, j), x[0])
+                else:
+                    with pytest.warns(RuntimeWarning, match="invalid value"):
+                        assert np.isnan(f(x, j))
+            x[:2] = [-np.inf, np.inf]
+            with pytest.warns(RuntimeWarning, match="invalid value"):
+                assert np.isnan(f(x, j))
+            x[1] = 0.
+
+    @skip_xp_backends(np_only=True, reason="NumPy warning & empty-buffer safety")
+    def test_zero_stride_nonfinite_warning_and_empty_outer_shapes(self, xp):
+        from scipy.stats._kstat import _kstat
+
+        for dt in (np.float16, np.float32, np.float64):
+            for val, expect_warn in [(1.0, False), (-0.0, False),
+                                     (np.nan, False), (np.inf, True),
+                                     (-np.inf, True)]:
+                dense = np.full(8, val, dtype=dt)
+                bcast = np.broadcast_to(np.array(val, dtype=dt), (8,))
+                for order in (1, 2, 4):
+                    with warnings.catch_warnings(record=True) as w_dense:
+                        warnings.simplefilter("always")
+                        r_dense = stats.kstat(dense, order)
+                    with warnings.catch_warnings(record=True) as w_bcast:
+                        warnings.simplefilter("always")
+                        r_bcast = stats.kstat(bcast, order)
+                    assert r_dense.dtype == r_bcast.dtype == dt
+                    assert_equal(r_dense, r_bcast)
+                    want_w = expect_warn and order >= 2
+                    assert bool(w_dense) == want_w
+                    assert bool(w_bcast) == want_w
+        for shape in [(0, 8), (2, 0, 8), (0, 0, 8)]:
+            for dt, out_dt in [(np.float16, np.float16),
+                               (np.float32, np.float32),
+                               (np.float64, np.float64),
+                               (np.int64, np.float64),
+                               (bool, np.float64)]:
+                arr = np.empty(shape, dtype=dt)
+                for order in (1, 2, 4):
+                    got = _kstat(arr, order, -1)
+                    assert got.shape == shape[:-1] and got.dtype == out_dt
+                    pub = stats.kstat(arr, order, axis=-1)
+                    assert pub.shape == shape[:-1] and pub.dtype == out_dt
+
 
 @make_xp_test_case(stats.kstatvar)
 class TestKstatVar:
+    @skip_xp_backends(np_only=True, reason="exact NumPy integer reduction")
+    @pytest.mark.parametrize("n, ref", [(1, 35/48), (2, 553/144)])
+    def test_exact_translated_variances(self, n, ref, xp):
+        x = np.array([0, 1, 2, 4], dtype=np.int64) + 2**60
+        assert_equal(stats.kstatvar(x, n=n), ref)
+
+    @skip_xp_backends(np_only=True, reason="non-contiguous axis=None dispatch")
+    def test_noncontiguous_and_broadcast_axis_none(self, xp):
+        base = np.arange(1, 17, dtype=np.int64).reshape(4, 4) + np.int64(2**55)
+        for view in (base.T, base[:, ::2], np.broadcast_to(base[0], (4, 4))):
+            _, _, _, _, v1, v2 = _exact_kstat_ref(view.ravel())
+            assert int(stats.kstatvar(view, 1, axis=None).view(np.uint64)) == _rn_even_bits(
+                v1, 53, -1022, 1023
+            )
+            assert int(stats.kstatvar(view, 2, axis=None).view(np.uint64)) == _rn_even_bits(
+                v2, 53, -1022, 1023
+            )
+
+    @skip_xp_backends(np_only=True, reason="binary64 final rounding")
+    def test_last_bit_negative_variance(self, xp):
+        x = np.array([-1., -1., 1., 1.])
+        assert_equal(stats.kstatvar(x), -8/9)
+
+    @skip_xp_backends(np_only=True, reason="binary64 final rounding")
+    @pytest.mark.parametrize("e", [16, 32, 340])
+    def test_joint_rounding(self, e, xp):
+        t = 2.**e
+        x = np.tile([0.]*8 + [4*t]*5 + [5*t]*2, (3, 1))
+        x[:, 0] = np.array([-273., 0., 273.]) * 2.**(-3*e-2)
+        assert_equal(stats.kstatvar(x, n=2, axis=1), [-1., 0., 1.])
+        k4 = -375/7 * t**4 if e < 256 else -np.inf
+        for n, ref in enumerate([2*t, 5*t**2, 225/91 * t**3, k4], 1):
+            assert_equal(stats.kstat(x, n=n, axis=1), np.full(3, ref))
+
+    @skip_xp_backends(np_only=True, reason="mapped observations")
+    def test_mapped_reductions(self, xp, tmp_path):
+        path = tmp_path / "mapped"
+        data = np.memmap(path, dtype=np.float64, mode="w+", shape=(8192,))
+        data[:] = 1.
+        data[0] += 2.**-40
+        data[1] += 2.**-52
+        assert_equal(stats.kstat(data, 1), np.nextafter(1., 2.))
+        t = 2.**16
+        data[:15] = [273.*2.**-50] + [0.]*7 + [4*t]*5 + [5*t]*2
+        assert_equal(stats.kstatvar(data[:15], 2), 1.)
+
+    @skip_xp_backends(np_only=True, reason="read-only binary64 mapping")
+    @pytest.mark.parametrize("parity", [0, 1])
+    def test_mapped_reflection(self, parity, xp, tmp_path):
+        n, h = 8192, 2.**-52
+        lo = 1. + parity*h
+        hi = lo + h
+        path = tmp_path / "mapped"
+        data = np.memmap(path, dtype=np.float64, mode="w+", shape=(n,))
+        data[:] = lo
+        x = np.memmap(path, dtype=np.float64, mode="r", shape=(n,))
+        view = np.asarray(x)
+        assert np.shares_memory(x, view) and not x.flags.writeable
+        for i, j in [(0, 3), (0, -3), (-8, 8), (0, 0), (8, -8)]:
+            data[0] = lo + (n//2 + i)*h
+            data[1] = lo + j*h
+            data.flush()
+            # The midpoint lies between lo and hi. Reflect each observation
+            # without rounding lo + hi, which would move the reference.
+            reflected = lo + (hi - x)
+            q = Fraction(lo) + Fraction(h)*Fraction(n//2 + i + j, n)
+            for row in (x, view):
+                assert_equal(stats.kstat(row, 1), float(q))
+            assert_equal(stats.kstat(reflected, 1), float(Fraction(lo)+Fraction(hi)-q))
+            if i + j == 0:
+                v = Fraction(h)**2 * ((n//2 + i)**2 + j*j - n//4) / (n-1)
+                assert_equal(stats.kstat(x, 2), float(v))
+                assert_equal(stats.kstat(reflected, 2), float(v))
+
+    @skip_xp_backends(np_only=True, reason="exact multi-block accumulation")
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+    def test_power_bin_boundaries(self, dtype, xp):
+        block = 1 << 16
+        # Zero block, largest exponent and smallest subnormal. Both merge
+        # directions must retain the carry at each power's upper boundary.
+        x = np.zeros(3*block, dtype=dtype)
+        x[0], x[-1] = np.finfo(dtype).max, np.finfo(dtype).smallest_subnormal
+        for row in (x, x[::-1].copy()):
+            n = len(row)
+            a, b = Fraction(float(row[0])), Fraction(float(row[-1]))
+            s = [a**k + b**k for k in range(1, 5)]
+            d = n*s[1] - s[0]**2
+            f = n**3*s[3] - 4*n*n*s[0]*s[2] + 6*n*s[0]**2*s[1] - 3*s[0]**4
+            expected = [s[0]/n, d/(n*(n-1)),
+                        (n*n*s[2]-3*n*s[0]*s[1]+2*s[0]**3)/(n*(n-1)*(n-2)),
+                        ((n+1)*f-3*(n-1)*d*d)/(n*n*(n-1)*(n-2)*(n-3))]
+            bits = np.dtype(dtype).itemsize * 8
+            p, emin, emax = {16: (11, -14, 15), 32: (24, -126, 127),
+                             64: (53, -1022, 1023)}[bits]
+            for order, value in enumerate(expected, 1):
+                got = stats.kstat(row, order)
+                assert int(got.view(f"u{bits//8}")) == _rn_even_bits(value, p, emin, emax)
+
+    @skip_xp_backends(np_only=True, reason="binary64 giant fiber exact rounding")
+    def test_positive_normal_giant_rounding_fiber(self, xp):
+        t = 2.0**250
+        a = 2.0**200
+        r = 2.0**198
+        base = [a] * 8 + [a + 4.0 * t] * 5 + [a + 5.0 * t] * 2
+        x = np.array([base, base, base], dtype=np.float64)
+        x[0, 0] = a - r
+        x[2, 0] = a + r
+        assert np.all(x > 0) and np.all(np.isfinite(x))
+        for j in (1, 2, 3, 4):
+            vals = stats.kstat(x, j, axis=1)
+            assert np.all(np.isfinite(vals))
+            assert_equal(vals, np.full(3, vals[1]))
+        got_v2 = stats.kstatvar(x, 2, axis=1)
+        t_i, r_i = 1 << 250, 1 << 198
+        v_pos = (Fraction(4 * t_i**3 * r_i, 273)
+                 + Fraction(142 * t_i**2 * r_i**2, 1911)
+                 - Fraction(4 * t_i * r_i**3, 105)
+                 + Fraction(r_i**4, 225))
+        v_neg = (Fraction(-4 * t_i**3 * r_i, 273)
+                 + Fraction(142 * t_i**2 * r_i**2, 1911)
+                 + Fraction(4 * t_i * r_i**3, 105)
+                 + Fraction(r_i**4, 225))
+        assert_equal(got_v2, [float(v_neg), 0.0, float(v_pos)])
+        assert got_v2[2] - got_v2[0] > 6.97e283
+
+    @skip_xp_backends(np_only=True, reason="exact Pearson kurtosis sign boundary")
+    def test_kurtosis_sign_boundary(self, xp):
+        samples = [
+            np.array([-1., -1., 1., 1.]),
+            np.array([-1., 0., 0., 1.]),
+            np.array([-3., -3., -3., -1., 1., 3., 3., 3.]),
+            np.array([-3., -3., -3., -2., 2., 3., 3., 3.]),
+            np.array([-3., -3., -3., 0., 0., 3., 3., 3.]),
+            np.array([0.] * 8 + [4.] * 5 + [5.] * 2),
+        ]
+        for arr in samples:
+            xs = [Fraction(v) for v in arr.tolist()]
+            n = len(xs)
+            mu = sum(xs) / n
+            m2 = sum((v - mu)**2 for v in xs) / n
+            m4 = sum((v - mu)**4 for v in xs) / n
+            c_n = Fraction(n * n - 3, (n - 1)**2)
+            v_exact = Fraction(n, (n - 2) * (n - 3)) * (m4 - c_n * m2 * m2)
+            assert_equal(stats.kstatvar(arr, 2), float(v_exact))
+
+    @skip_xp_backends(np_only=True, reason="unaligned NumPy buffer views")
+    @pytest.mark.parametrize("dtype", [np.float64, np.float32, np.float16])
+    def test_unaligned_views(self, dtype, xp):
+        src = np.linspace(-3.0, 7.0, 257, dtype=dtype)
+        raw = bytearray(1 + src.nbytes)
+        raw[1:] = src.tobytes()
+        unaligned = np.frombuffer(raw, dtype=dtype, offset=1)
+        assert not unaligned.flags.aligned
+        for order in (1, 2, 3, 4):
+            assert_equal(stats.kstat(unaligned, order), stats.kstat(src, order))
+        for order in (1, 2):
+            assert_equal(stats.kstatvar(unaligned, order),
+                         stats.kstatvar(src, order))
+
     @pytest.mark.filterwarnings("ignore:invalid value encountered")  # Dask
     def test_empty_input(self, xp):
         x = xp.asarray([])
