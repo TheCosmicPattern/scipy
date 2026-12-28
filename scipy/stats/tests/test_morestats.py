@@ -4740,6 +4740,27 @@ if probe_flag:
                 assert_equal(result.view(word), words)
 
     @skip_xp_backends(np_only=True, reason="exact field guard")
+    def test_narrow_subnormal_vector_zero_and_tail(self, xp):
+        rng = np.random.default_rng(318093)
+        for dtype, word, p, emin, emax, fbits, signbit in (
+                (np.float16, 'u2', 11, -14, 15, 10, 15),
+                (np.float32, 'u4', 24, -126, 127, 23, 31)):
+            uint = np.uint16 if dtype is np.float16 else np.uint32
+            for n in (129, 257):
+                words = rng.integers(1, 1 << fbits, size=n, dtype=uint)
+                words |= rng.integers(0, 2, size=n, dtype=uint) << signbit
+                words[:2] = (0, 1 << signbit)
+                row = words.view(dtype)
+                values = [Fraction(float(x)) for x in row]
+                total = sum(values)
+                squares = sum(x*x for x in values)
+                expected = (total/n, (n*squares-total*total)/(n*(n-1)))
+                for data in (row, row[::-1], np.repeat(row, 2)[::2]):
+                    for order, exact in enumerate(expected, 1):
+                        got = np.asarray(stats.kstat(data, order))
+                        assert int(got.view(word)) == _rn_even_bits(exact, p, emin, emax)
+
+    @skip_xp_backends(np_only=True, reason="exact field guard")
     def test_narrow_peak_return_with_subnormal_occurrences(self, xp):
         rng = np.random.default_rng(318092)
         for dtype, word, p, emin, emax in ((np.float16, 'u2', 11, -14, 15),
