@@ -830,6 +830,240 @@ def test_axis_nan_policy_decorated_positional_args():
         stats.kruskal(*x, samples=x)
 
 
+def test_single_sample_reuses_signature_and_preserves_axis(monkeypatch):
+    import scipy.stats._axis_nan_policy as policy
+
+    def unexpected(*args, **kwds):
+        raise AssertionError("unexpected inspection or concatenation")
+
+    x = np.arange(15.).reshape(3, 5)
+    x.flags.writeable = False
+    with monkeypatch.context() as patch:
+        patch.setattr(policy.inspect, 'signature', unexpected)
+        patch.setattr(policy.inspect, 'getfullargspec', unexpected)
+        patch.setattr(policy, '_broadcast_concatenate', unexpected)
+        result = stats.moment(x, order=2, axis=0, keepdims=True)
+        result_last = stats.moment(x, order=2, axis=-1, keepdims=True)
+        result_i64 = stats.moment(x, order=2, axis=np.int64(0), keepdims=True)
+        result_intp = stats.moment(x, order=2, axis=np.intp(-1), keepdims=True)
+    expected = np.var(x, axis=0, keepdims=True)
+    expected_last = np.var(x, axis=-1, keepdims=True)
+    assert_equal(result, expected)
+    assert_equal(result_last, expected_last)
+    assert_equal(result_i64, expected)
+    assert_equal(result_intp, expected_last)
+    with pytest.raises(TypeError):
+        stats.moment(x, 2, order=3)
+    with pytest.raises(AxisError):
+        stats.moment(x, axis=2)
+
+
+def test_single_sample_conditional_nan_propagation(monkeypatch):
+    import scipy.stats._axis_nan_policy as policy
+
+    calls = []
+    contains_nan = policy._contains_nan
+
+    def track(x, *args, **kwds):
+        calls.append(x.shape)
+        return contains_nan(x, *args, **kwds)
+
+    @policy._axis_nan_policy_factory(
+        lambda x: x, n_outputs=1, result_to_tuple=lambda x, _: (x,),
+        override={"propagates_nan": lambda x, native=False: native}
+    )
+    def reduce(x, native=False, *, axis=0):
+        return np.sum(x, axis=axis)
+
+    monkeypatch.setattr(policy, '_contains_nan', track)
+    x = np.array([1., np.nan, 2.])
+    assert np.isnan(reduce(x, native=True))
+    assert not calls
+    assert np.isnan(reduce(x))
+    assert calls
+    assert reduce(x, native=True, nan_policy='omit') == 3.
+    with pytest.raises(ValueError, match='nan'):
+        reduce(x, native=True, nan_policy='raise')
+
+
+def test_axis_dispatch_wrapped_and_multisample_compatibility():
+    # Wrapped functions (e.g., via _rename_parameter) preserve keyword-only
+    # positional limits, and single-sample fast paths preserve read-only views
+    # and compatibility with masked, paired, and multi-sample statistics.
+    x = np.arange(12., dtype=float)
+    with pytest.raises(TypeError):
+        stats.ks_1samp(x, 'norm', (), 'two-sided', 'auto', 0)
+    with pytest.raises(TypeError):
+        stats.ks_2samp(x, x + 1, 'two-sided', 'auto', 0)
+    with pytest.raises(TypeError):
+        stats.kstest(x, 'norm', (), 20, 'two-sided', 'auto', 0)
+    x2 = x.reshape(3, 4)
+    assert_equal(stats.skew(x2, axis=1), stats.skew(x2[::-1, ::-1], axis=1)[::-1])
+    xm = np.ma.masked_array([[1., 2., 3., 4.], [5., 6., 7., 8.]],
+                            mask=[[0, 0, 1, 0], [0, 1, 0, 0]])
+    assert_allclose(stats.moment(xm, 2, axis=1), [14 / 9, 14 / 9], rtol=1e-15)
+    res = stats.ttest_rel(x2, x2 + [1.0, 2.0, 1.5, 0.5], axis=1)
+    assert res.statistic.shape == (3,)
+
+
+def test_axis_dispatch_signature_and_concurrency_compatibility(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import functools
+    import inspect
+    from scipy.stats._axis_nan_policy import _axis_nan_policy_factory
+
+    deco = _axis_nan_policy_factory(
+        lambda x: x, default_axis=-1, n_samples=1, n_outputs=1,
+        result_to_tuple=lambda res, _: (res,),
+    )
+
+    @deco
+    def f_pos_kw(a, /, scale=1.0, *, bias=0.0):
+        return np.mean(a, axis=-1) * scale + bias
+
+    x = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    assert_equal(f_pos_kw(x, 2.0, bias=1.0), [5.0, 11.0])
+    with pytest.raises(TypeError):
+        f_pos_kw(x, 2.0, 1.0)  # bias is keyword-only
+
+    # Explicit __signature__ override, functools.partial, nested @wraps, and callable
+    def _explicit_impl(x, *, factor=1.0):
+        return np.mean(x, axis=-1) * factor
+
+    def f_explicit(*args, **kwargs):
+        return _explicit_impl(*args, **kwargs)
+
+    f_explicit.__signature__ = inspect.signature(_explicit_impl)
+    wrapped_explicit = deco(f_explicit)
+    assert 'factor' in inspect.signature(wrapped_explicit).parameters
+    assert 'axis' in inspect.signature(wrapped_explicit).parameters
+    assert_equal(wrapped_explicit(x, factor=3.0), [6.0, 15.0])
+    with pytest.raises(TypeError):
+        wrapped_explicit(x, 3.0)
+
+    def _base_partial(a, scale=1.0, *, bias=0.0):
+        return np.mean(a, axis=-1) * scale + bias
+
+    pfunc = functools.partial(_base_partial, bias=2.0)
+    pfunc.__name__ = "partial_stat"
+    wrapped_partial = deco(pfunc)
+    assert_equal(wrapped_partial(x, 3.0), [8.0, 17.0])
+    with pytest.raises(TypeError):
+        wrapped_partial(x, 3.0, 1.0)  # bias remains keyword-only
+
+    def _outer_wrap(fn):
+        @functools.wraps(fn)
+        def _inner(*args, **kwargs):
+            return fn(*args, **kwargs)
+        return _inner
+
+    wrapped_nested = deco(_outer_wrap(_base_partial))
+    assert_equal(wrapped_nested(x, 2.0, bias=1.0), [5.0, 11.0])
+    with pytest.raises(TypeError):
+        wrapped_nested(x, 2.0, 1.0)
+
+    class CallableStat:
+        __name__ = "callable_stat"
+
+        def __call__(self, data, weight=1.0):
+            return np.mean(data, axis=-1) * weight
+
+    wrapped_callable = deco(CallableStat())
+    assert_equal(wrapped_callable(x, weight=2.0), [4.0, 10.0])
+
+    # Behavioral contract (value, shape, dtype, read-only isolation, non-mutation)
+    # across writable, read-only, reversed, Fortran-order, zero-stride, non-native
+    # endian, memmap, and subclass single-sample inputs on both the vectorized
+    # copy-avoidance fast path and the non-vectorized slice-wise path.
+    @deco
+    def _inspect_readonly(a, axis=-1):
+        assert not a.flags.writeable
+        return np.mean(a, axis=axis)
+
+    @deco
+    def _mutating_slice(a):
+        assert a.flags.writeable
+        a[0] = -999.0
+        return np.mean(a)
+
+    base = np.arange(24., dtype=np.float64).reshape(4, 6)
+    base_ro = base.copy()
+    base_ro.flags.writeable = False
+    base_f = np.asfortranarray(base)
+    base_rev = base[::-1, ::-1]
+    base_bcast = np.broadcast_to(base[0], (4, 6))
+    base_be = base.astype('>f8')
+    for variant, expected in [
+        (base, np.mean(base, axis=-1)),
+        (base_ro, np.mean(base_ro, axis=-1)),
+        (base_f, np.mean(base_f, axis=-1)),
+        (base_rev, np.mean(base_rev, axis=-1)),
+        (base_bcast, np.mean(base_bcast, axis=-1)),
+        (base_be, np.mean(base_be, axis=-1)),
+    ]:
+        snap = variant.copy()
+        res = _inspect_readonly(variant, axis=-1)
+        assert res.shape == expected.shape and res.dtype == expected.dtype
+        assert_equal(res, expected)
+        assert_equal(variant, snap)
+        mut_res = _mutating_slice(variant, axis=-1)
+        exp_mut = snap.copy()
+        exp_mut[:, 0] = -999.0
+        assert_equal(mut_res, np.mean(exp_mut, axis=-1))
+        assert_equal(variant, snap)
+
+    # ndarray subclass and memory-mapped array inputs
+    class TaggedArray(np.ndarray):
+        pass
+
+    sub = x.view(TaggedArray)
+    assert_equal(f_pos_kw(sub, 1.0, axis=1), [2.0, 5.0])
+    assert_allclose(stats.moment(sub, 2, axis=1), [2.0 / 3.0, 2.0 / 3.0])
+    mm_path = tmp_path / "dispatch_mm.dat"
+    mm = np.memmap(mm_path, dtype=np.float64, mode="w+", shape=x.shape)
+    mm[:] = x
+    mm.flush()
+    assert_equal(f_pos_kw(mm, 1.0, axis=1), [2.0, 5.0])
+    assert_allclose(stats.moment(mm, 2, axis=1), [2.0 / 3.0, 2.0 / 3.0])
+    del mm
+
+    # Concurrent multithreaded calls exercising cached signature & fast dispatch
+    rng = np.random.default_rng(27046)
+    mat = rng.standard_normal((16, 64))
+    ref_fn = f_pos_kw(mat, 2.0, bias=1.0, axis=1)
+    ref_m2 = stats.moment(mat, 2, axis=1)
+    ref_sk = stats.skew(mat, axis=1)
+    ref_ku = stats.kurtosis(mat, axis=1)
+
+    def _worker(i):
+        if i % 2 == 0:
+            assert_equal(f_pos_kw(mat, 2.0, bias=1.0, axis=1), ref_fn)
+            assert_equal(stats.moment(mat, 2, axis=1), ref_m2)
+            assert_equal(stats.skew(mat, axis=1), ref_sk)
+            assert_equal(stats.kurtosis(mat, axis=1), ref_ku)
+        else:
+            m = mat[:, ::-1]
+            assert_allclose(f_pos_kw(m, 2.0, bias=1.0, axis=1), ref_fn, rtol=1e-13, atol=1e-14)
+            assert_allclose(stats.moment(m, 2, axis=1), ref_m2, rtol=1e-13, atol=1e-14)
+            assert_allclose(stats.skew(m, axis=1), ref_sk, rtol=1e-12, atol=1e-13)
+            assert_allclose(stats.kurtosis(m, axis=1), ref_ku, rtol=1e-12, atol=1e-13)
+        return i
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        assert sorted(ex.map(_worker, range(32))) == list(range(32))
+
+
+def test_single_sample_reversed_and_missing():
+    x = np.arange(24.).reshape(2, 3, 4)[:, ::-1, ::-1]
+    x[0, 1, 2] = np.nan
+    original = x.copy()
+    x.flags.writeable = False
+    for axis in (0, 1, -1, (0, 2)):
+        result = stats.moment(x, 2, axis=axis, keepdims=True, nan_policy='omit')
+        assert_allclose(result, np.nanvar(x, axis=axis, keepdims=True), rtol=1e-14)
+    assert_equal(x, original)
+
+
 def test_axis_nan_policy_decorated_keyword_samples():
     # Test for correct behavior of function decorated with
     # _axis_nan_policy_decorator whether samples are provided as positional or
